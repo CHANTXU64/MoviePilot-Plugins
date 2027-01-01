@@ -3,7 +3,6 @@
 import json
 from pathlib import Path, PurePosixPath
 
-from .diagnostics import form_check, requirements
 from .source import Mount
 
 
@@ -117,138 +116,38 @@ def resolve_mounts(config, conf, local_dirs):
     return tuple(m for m in mounts if not any(root.remote in m.remote.parents for root in mounts))
 
 
-def settings_form(downloaders, local_dirs, mode, previous, probes=None):
-    names = list(downloaders)
-    default = names[0] if len(names) == 1 else ""
-    model = {"enabled": False, "downloader": default, "mapping_mode": mode, "mounts": ""}
-    probes = probes or {}
-    catalog = {name: mp_mounts(conf, local_dirs) for name, conf in downloaders.items()}
-    # MP overlays the stored enabled value on the model. When prerequisites fail,
-    # show an unchecked, disabled switch even for a formerly enabled installation.
-    choices = []
-    for name, conf in downloaders.items():
-        if requirements(conf, probes.get(name)):
-            continue
-        key = selection_key(name)
-        modes = ["(mapping_mode === 'manual' && typeof mounts === 'string' && mounts.includes('=>'))"]
-        if catalog[name]:
-            modes.extend(["mapping_mode === 'auto'", f"(mapping_mode === 'select' && {key}?.length > 0)"])
-        choices.append(f"(downloader === {json.dumps(name)} && ({' || '.join(modes)}))")
-    allowed = "(" + " || ".join(choices or ["false"]) + ")"
-    fields = [
-        {"component": "VSwitch", "props": {"model": "enabled", "label": "启用边下边播", "show": allowed}},
-        {"component": "VSwitch", "props": {"disabled": True, "label": "启用边下边播", "show": "!" + allowed}},
-        {
-            "component": "VSelect",
-            "props": {
-                "model": "downloader",
-                "label": "qBittorrent 下载器",
-                "items": [
-                    {"title": name + ("（默认）" if conf.default else ""), "value": name}
-                    for name, conf in downloaders.items()
-                ],
-                "hint": "请选择单集试看任务实际使用的下载器。",
-                "persistent-hint": len(names) > 1,
-                "placeholder": "请选择已启用的下载器",
-                "no-data-text": "没有可选的 qBittorrent 下载器",
-            },
-        },
-    ]
-    if not names or (previous and previous not in names):
-        message = (
-            "请先在 MP 中添加并启用 qBittorrent 下载器，再重新打开插件设置。"
-            if not names
-            else "原下载器已停用或更名，请重新选择。"
-        )
-        warning = {"type": "warning", "variant": "tonal"}
-        if names:
-            warning["show"] = "downloader === " + json.dumps(previous)
-        fields.append({"component": "VAlert", "props": warning, "text": message})
-    for name, conf in downloaders.items():
-        fields.append(form_check(conf, "downloader === " + json.dumps(name), probes.get(name)))
-    fields.append(
-        {
-            "component": "VSelect",
-            "props": {
-                "model": "mapping_mode",
-                "label": "目录映射",
-                "items": [
-                    {"title": "自动使用 MP 配置", "value": "auto"},
-                    {"title": "只使用选中的目录", "value": "select"},
-                    {"title": "手动填写", "value": "manual"},
-                ],
-            },
-        }
-    )
-    for name, conf in downloaders.items():
-        mounts = catalog[name]
-        key = selection_key(name)
-        model[key] = []
-        # FormRender evaluates show expressions. Quote names as JSON literals,
-        # never interpolate paths, credentials or executable configuration.
-        condition = "downloader === " + json.dumps(name)
-        labels = [f"{m.remote} → {m.local}" for m in mounts]
-        if not mounts:
-            message = (
-                "没有可用的本地目录映射。请检查 MP 中的目录和存储类型，或改为手动填写。"
-                if conf.path_mapping
-                else "请先在 MP 设置本地下载目录，或改为手动填写。"
-            )
-            fields.append(
-                {
-                    "component": "VAlert",
-                    "props": {
-                        "type": "warning",
-                        "variant": "tonal",
-                        "show": condition + " && mapping_mode !== 'manual'",
-                    },
-                    "text": message,
-                }
-            )
-            continue
-        origin = "下载器的路径映射" if conf.path_mapping else "MP 本地下载目录，按相同路径读取"
-        fields.append(
-            {
-                "component": "VAlert",
-                "props": {
-                    "show": condition + " && mapping_mode === 'auto'",
-                    "type": "info",
-                    "variant": "tonal",
-                    "class": "text-pre-wrap text-break mb-3",
-                },
-                "text": origin + "（qB → MP）\n" + "\n".join(labels),
-            }
-        )
-        fields.append(
-            {
-                "component": "VSelect",
-                "props": {
-                    "show": condition + " && mapping_mode === 'select'",
-                    "model": key,
-                    "label": "允许读取的目录（qB → MP）",
-                    "multiple": True,
-                    "chips": True,
-                    "closable-chips": True,
-                    "items": [
-                        {"title": label, "value": option_id(m)}
-                        for label, m in zip(labels, mounts, strict=True)
-                    ],
-                    "hint": "可多选，需覆盖未完成和完成目录。未选择或有失效项时无法读取，请移除失效项并重新选择。",
-                    "persistent-hint": True,
-                },
-            }
-        )
-    fields.append(
-        {
-            "component": "VTextarea",
-            "props": {
-                "show": "mapping_mode === 'manual'",
-                "model": "mounts",
-                "label": "自定义映射（qB → MP）",
-                "placeholder": "/downloads => /mnt/downloads",
-                "hint": "每行一组，手动规则会替代 MP 映射。",
-                "persistent-hint": True,
-            },
-        }
-    )
-    return [{"component": "VForm", "content": fields}], model
+def panel_model(downloaders, config):
+    """Only plugin-owned fields may round-trip through the editor and MP's save API."""
+    default = next(iter(downloaders)) if len(downloaders) == 1 else ""
+    name = config.get("downloader") or default
+    mode = mode_for(config)
+    model = {
+        "enabled": config.get("enabled") is True,
+        "downloader": name if isinstance(name, str) else "",
+        "mapping_mode": mode if mode in ("auto", "select", "manual") else "manual",
+        "mounts": config.get("mounts") if isinstance(config.get("mounts"), str) else "",
+    }
+    # Preserve explicit selections even while a service is disabled or renamed.
+    for key, value in config.items():
+        if (
+            key.startswith("paths_")
+            and isinstance(value, list)
+            and all(isinstance(item, str) for item in value)
+        ):
+            model[key] = value
+    return model
+
+
+def panel_options(downloaders, model, local_dirs):
+    """Use the same directory catalog as the reader, including when previewing unsaved changes."""
+    conf = downloaders.get(model["downloader"])
+    mounts = mp_mounts(conf, local_dirs) if conf else ()
+    return {
+        "downloaders": [
+            {"title": name + ("（默认）" if item.default else ""), "value": name}
+            for name, item in downloaders.items()
+        ],
+        "selection_key": selection_key(conf.name) if conf else "",
+        "paths": [{"title": f"{m.remote} → {m.local}", "value": option_id(m)} for m in mounts],
+        "same_path": bool(conf and not conf.path_mapping),
+    }

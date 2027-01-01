@@ -9,10 +9,11 @@ from trialstream.settings import (
     mode_for,
     mp_mounts,
     option_id,
+    panel_model,
+    panel_options,
     parse_mounts,
     resolve_mounts,
     selection_key,
-    settings_form,
 )
 from trialstream.source import Mount
 
@@ -120,21 +121,32 @@ class SettingsTests(unittest.TestCase):
 
     def test_form_preselects_only_one_and_never_serializes_credentials(self):
         services = {"home": self.conf}
-        form, model = settings_form(services, directories, "auto", "")
+        model = panel_model(services, {})
         self.assertEqual(model["downloader"], "home")
-        self.assertNotIn("secret", json.dumps([form, model]))
+        options = panel_options(services, model, directories)
+        self.assertNotIn("secret", json.dumps([options, model]))
         second = qb('qB "新"')
         services[second.name] = second
-        form, model = settings_form(services, directories, "auto", "")
+        model = panel_model(services, {})
         self.assertEqual(model["downloader"], "")
-        picks = [f["props"] for f in form[0]["content"] if f["props"].get("multiple")]
-        self.assertEqual(len(picks), 2)
-        self.assertNotEqual(picks[0]["model"], picks[1]["model"])
-        self.assertIn(json.dumps(second.name), picks[1]["show"])
-        self.assertEqual(picks[0]["items"][0]["title"], "/in → /media/tmp")
-        self.assertEqual(picks[0]["items"][0]["value"], option_id(self.tmp))
+        self.assertEqual(panel_options(services, model, directories)["paths"], [])
+        other = panel_options(services, dict(model, downloader=second.name), directories)
+        self.assertNotEqual(options["selection_key"], other["selection_key"])
+        self.assertEqual(other["downloaders"][1]["value"], second.name)
+        self.assertEqual(options["paths"][0]["title"], "/in → /media/tmp")
+        self.assertEqual(options["paths"][0]["value"], option_id(self.tmp))
+        self.assertTrue(other["same_path"])
 
-    def test_missing_downloader_and_unusable_directory_show_warning(self):
+    def test_missing_downloader_and_unusable_directory_have_no_options(self):
         for services in [{}, {"home": qb(rows=[("smb:/share", "/dl")])}]:
-            form, _ = settings_form(services, directories, "auto", "")
-            self.assertTrue(any(f["props"].get("type") == "warning" for f in form[0]["content"]))
+            self.assertFalse(panel_options(services, panel_model(services, {}), directories)["paths"])
+
+    def test_editor_preserves_legacy_mappings_but_drops_diagnostic_fields(self):
+        config = dict(self.config, mounts="/q => /mp", password="secret", checks=["stale"])
+        config[self.key] = [option_id(self.tmp)]
+        model = panel_model({}, config)
+        self.assertEqual(model["mapping_mode"], "manual")
+        self.assertEqual(model["mounts"], config["mounts"])
+        self.assertEqual(model[self.key], config[self.key])
+        self.assertNotIn("password", model)
+        self.assertNotIn("checks", model)

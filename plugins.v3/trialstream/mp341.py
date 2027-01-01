@@ -13,11 +13,13 @@ from app.application.downloader import DownloaderHelper
 from app.runtime.version import get_app_version
 from app.sdk.queries import get_download_history
 from fastapi import Depends, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from .control import Actor, Control, control_routes, resolve
-from .diagnostics import check_page, requirements
-from .settings import mode_for, resolve_mounts, settings_form
-from .stream import data_routes, denied
+from .diagnostics import panel_checks, requirements
+from .settings import panel_model, panel_options, resolve_mounts
+from .stream import PRIVATE, data_routes, denied
 
 
 def _downloaders():
@@ -66,11 +68,17 @@ _ADMIN = Depends(get_current_active_superuser)
 _LOGIN = Depends(verify_token)
 
 
+class PanelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    config: dict | None = None
+    refresh: bool = False
+
+
 class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.3"
+    plugin_version = "0.1.4"
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
@@ -81,7 +89,6 @@ class Plugin:
     _requested = False
     _users = None
     _saved_config = None
-    _mode = "auto"
     _name = ""
 
     def init_plugin(self, config=None):
@@ -93,7 +100,7 @@ class Plugin:
         if "mapping_mode" not in config:
             # 0.1.0 trimmed the text input before matching an instance.
             name = config["downloader"] = name.strip()
-        self._name, self._mode = name, mode_for(config)
+        self._name = name
         self._saved_config = config
         self._probe_lock = threading.Lock()
         self._probe_cache = None
@@ -163,13 +170,6 @@ class Plugin:
         prefs = self._probe(self._name) if conf and not requirements(conf) else {}
         return self._check(conf, prefs)
 
-    def _preview(self, downloaders):
-        name = self._name or (next(iter(downloaders)) if len(downloaders) == 1 else "")
-        conf = downloaders.get(name)
-        prefs = self._probe(name, refresh=True) if conf else {}
-        self._check(conf, prefs)
-        return name, prefs
-
     def _current(self, request: Request, user=_ADMIN, token=_LOGIN):
         # verify_token also accepts static API credentials. Require a real bearer
         # header and a direct authentication token for this exact local account.
@@ -191,11 +191,37 @@ class Plugin:
     def get_api(self):
         if self._control is None:
             self.init_plugin()
-        return control_routes(self._control, self._current) + data_routes(self._control.tickets)
+        return [
+            *control_routes(self._control, self._current),
+            *data_routes(self._control.tickets),
+            {"path": "/check", "endpoint": self._panel, "methods": ["POST"], "auth": "bear"},
+        ]
+
+    @staticmethod
+    def get_render_mode():
+        return "vue", "ui"
 
     def get_form(self):
+        return None, panel_model(_downloaders(), self._saved_config or {})
+
+    def get_page(self):
+        # MP loads the same Vue component for Page and Config. No second Vuetify screen.
+        return []
+
+    def _panel(self, body: PanelRequest, _user=_ADMIN):
         downloaders = _downloaders()
-        # Only get the directory catalog once, and only for downloaders without explicit mappings.
+        saved = self._saved_config or {}
+        model = panel_model(downloaders, saved if body.config is None else body.config)
+        name = model["downloader"]
+        conf = downloaders.get(name)
+        # Only an enabled, server-configured qB can be checked. Never connect to a submitted host.
+        prefs = self._probe(name, refresh=body.refresh) if conf else {}
+        recent = []
+        if name == self._name:
+            self._check(conf, prefs)
+            if self._control and self._requested:
+                recent = self._control.recent_scheduling()
+
         directories = None
 
         def local_dirs():
@@ -204,17 +230,14 @@ class Plugin:
                 directories = _local_dirs()
             return directories
 
-        name, prefs = self._preview(downloaders)
-        return settings_form(downloaders, local_dirs, self._mode, self._name, {name: prefs})
-
-    def get_page(self):
-        downloaders = _downloaders()
-        name, prefs = self._preview(downloaders)
-        # Match the form's sole-downloader preview, without enabling the plugin or saving anything.
-        config = dict(self._saved_config or {}, downloader=name)
-        mounts = resolve_mounts(config, downloaders.get(name), _local_dirs)
-        recent = self._control.recent_scheduling() if self._control and self._requested else []
-        return check_page(name, downloaders, self._enabled, mounts, prefs, recent)
+        mounts = resolve_mounts(model, conf, local_dirs)
+        data = {
+            "model": model,
+            "active": self._enabled and name == self._name,
+            **panel_options(downloaders, model, local_dirs),
+            **panel_checks(name, downloaders, mounts, prefs, recent),
+        }
+        return JSONResponse(data, headers=PRIVATE)
 
     def stop_service(self):
         self._requested = False
