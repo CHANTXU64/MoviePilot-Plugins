@@ -1,0 +1,278 @@
+"""Resolve a trial receipt through MoviePilot's server-side creation binding, never a client path."""
+
+import re
+import secrets
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from fastapi import Depends, HTTPException
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from .index import startup
+from .source import TorrentSource, Unavailable
+from .stream import PRIVATE, Session, Tickets, denied
+
+
+class Target(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    history_id: int = Field(gt=0, lt=2**63)
+    subscription_id: int = Field(gt=0, lt=2**63)
+    created_at: int = Field(gt=0, lt=2**40)
+    media_source: str = Field(min_length=1, max_length=64)
+    media_id: str = Field(min_length=1, max_length=128)
+    season: int = Field(ge=0, le=9999)
+    episode: int = Field(ge=1, le=99999)
+    episode_group: str | None = Field(default=None, max_length=128)
+    downloader: str = Field(min_length=1, max_length=128)
+
+    @field_validator("created_at", mode="before")
+    @classmethod
+    def local_subscription_date(cls, value):
+        # A subscription timestamp is in MP's local timezone. Do not use the TV's timezone.
+        if isinstance(value, str):
+            return int(time.mktime(time.strptime(value, "%Y-%m-%d %H:%M:%S")))
+        return value
+
+
+class OpenRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    target: Target
+    request_id: str = Field(min_length=1, max_length=128)
+    source_id: str = Field(min_length=1, max_length=128)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+@dataclass(frozen=True)
+class Actor:
+    user_id: int
+    owner: str
+
+    @classmethod
+    def from_user(cls, user):
+        if not (
+            user
+            and user.is_active
+            and user.is_superuser
+            and user.notification_identity
+            and user.account_type == "local"
+            and not user.authorization_id
+        ):
+            raise denied(403)
+        return cls(user.id, user.notification_identity)
+
+
+@dataclass(frozen=True)
+class Binding:
+    actor: Actor
+    target: Target
+    infohash: str
+    recorded: int
+
+
+def _matches(history, target):
+    note = history.note
+    if not isinstance(note, Mapping):
+        return False
+    subscription = note.get("subscription_download")
+    selection = note.get("confirmed_selection")
+    if not isinstance(subscription, Mapping) or not isinstance(selection, Mapping):
+        return False
+    selections = selection.get("downloaders")
+    return (
+        history.type == "电视剧"
+        and history.media_source == target.media_source
+        and history.media_id == target.media_id
+        and history.seasons == f"S{target.season:02}"
+        and history.episodes == f"E{target.episode:02}"
+        and (history.episode_group or None) == (target.episode_group or None)
+        and subscription.get("subscription_id") == target.subscription_id
+        and subscription.get("submission_type") == "initial"
+        and tuple(subscription.get("initial_episodes") or ()) == (target.episode,)
+        and not subscription.get("upgrade_episodes")
+        and selection.get("version") == 3
+        and isinstance(selections, Mapping)
+        and tuple(tuple(pair) for pair in selections.get(target.downloader, ())) == ((0, 0),)
+    )
+
+
+def resolve(actor, target, history_by_id, owned_tasks):
+    history = history_by_id(target.history_id)
+    if history is None:
+        raise Unavailable("gone")
+    infohash = history.download_hash
+    if (
+        history.id != target.history_id
+        or history.downloader != target.downloader
+        or not re.fullmatch("[0-9a-f]{40}", infohash or "")
+    ):
+        raise Unavailable("unsupported")
+    key = (target.downloader, infohash)
+    # 3.4.1 writes this binding in the same transaction as a NEW task only. Reuse does
+    # not update the binding; a subsequent creation of the same hash replaces it.
+    owned = owned_tasks(actor.owner, [key]).get(key)
+    if (
+        not owned
+        or owned.id != target.history_id
+        or owned.downloader != target.downloader
+        or owned.download_hash != infohash
+        or owned.date != history.date
+        or not _matches(owned, target)
+    ):
+        raise Unavailable("unsupported")
+    recorded = int(time.mktime(time.strptime(owned.date, "%Y-%m-%d %H:%M:%S")))
+    if not target.created_at - 10 <= recorded <= int(time.time()) + 10:
+        raise Unavailable("unsupported")
+    return Binding(actor, target, infohash, recorded)
+
+
+@dataclass
+class Entry:
+    session: Session
+    touched: float
+    video: int | None = None
+
+
+class Control:
+    """One explicitly configured downloader. Only the SDK adapter may create the qB client."""
+
+    def __init__(self, enabled, name, mounts, resolve_binding, instance, client):
+        self.tickets = Tickets(enabled)
+        self.name = name
+        self.mounts = mounts
+        self.resolve_binding = resolve_binding
+        self.instance = instance
+        self.client = client
+        self.entries: dict[Binding, Entry] = {}
+        self.lock = threading.Lock()
+
+    def close(self):
+        self.tickets.close()
+        with self.lock:
+            entries, self.entries = self.entries, {}
+        for entry in entries.values():
+            entry.session.source.retire()
+
+    def _resolve(self, actor, target):
+        if self.tickets.closed or not self.tickets.enabled():
+            raise denied(403)
+        if target.downloader != self.name:
+            raise Unavailable("unsupported")
+        return self.resolve_binding(actor, target)
+
+    def _create(self, binding):
+        instance = self.instance()
+        if instance is None:
+            raise Unavailable("unsupported")
+        source = TorrentSource(self.client(instance), binding.infohash, self.mounts)
+        if not binding.target.created_at - 10 <= source.meta.added <= binding.recorded + 10:
+            raise Unavailable("unsupported")
+
+        def authorized():
+            try:
+                return self.instance() is instance and self._resolve(binding.actor, binding.target) == binding
+            except (Unavailable, HTTPException):
+                return False
+
+        return Entry(Session(secrets.token_urlsafe(24), source, authorized), time.monotonic())
+
+    def status(self, actor, target):
+        binding = self._resolve(actor, target)
+        # Coalesce metadata creation and container probes. HTTP video reads do not take this lock.
+        if not self.lock.acquire(blocking=False):
+            raise Unavailable("pending")
+        try:
+            now = time.monotonic()
+            for key, entry in list(self.entries.items()):
+                if now - entry.touched > 90 and entry.session.expires <= time.time():
+                    entry.session.source.retire()
+                    del self.entries[key]
+            if binding not in self.entries:
+                if len(self.entries) >= 4:
+                    raise Unavailable("pending")
+                self.entries[binding] = self._create(binding)
+            entry = self.entries[binding]
+            session = entry.session
+            if not session.authorized():
+                del self.entries[binding]
+                raise Unavailable("gone")
+            entry.touched = now
+            source = session.source
+            prefix = source.prefix()
+            entry.video = startup(source)
+            ready = entry.video is not None
+            return {
+                "state": "startable" if ready else "waiting",
+                "source_id": session.source_id,
+                "candidate_prefix_bytes": prefix,
+                "size_bytes": source.meta.size,
+                "video_stream_index": entry.video,
+                "retry_after_s": 2,
+                "reason": None if ready else "pending",
+            }
+        finally:
+            self.lock.release()
+
+    def open(self, actor, request):
+        binding = self._resolve(actor, request.target)
+        with self.lock:
+            entry = self.entries.get(binding)
+            if not entry or entry.session.source_id != request.source_id:
+                raise denied(409)
+            if entry.video is None:
+                raise denied(409)
+            session = entry.session
+            session.source.prefix(force=True)
+            if request.session_id is None and startup(session.source) != entry.video:
+                raise denied(409)
+            if request.session_id is not None and session.session_id != request.session_id:
+                raise denied(403)
+            receipt = self.tickets.issue(session, request.request_id, request.session_id)
+            return {**receipt, "video_stream_index": entry.video}
+
+
+def control_routes(control, current):
+    actor_dependency = Depends(current)
+
+    def capabilities(actor: Actor = actor_dependency):
+        enabled = control.tickets.enabled() and not control.tickets.closed
+        return JSONResponse(
+            {
+                "protocol_version": 1,
+                "enabled": enabled,
+                "eligible": enabled,
+                "downloaders": [control.name] if enabled else [],
+                "containers": ["mp4", "mkv"] if enabled else [],
+            },
+            headers=PRIVATE,
+        )
+
+    def status(target: Target, actor: Actor = actor_dependency):
+        try:
+            result = control.status(actor, target)
+        except HTTPException:
+            raise
+        except Unavailable as error:
+            state = {"gone": "gone", "unsupported": "unsupported", "corrupt": "unsupported"}
+            result = {"state": state.get(error.state, "waiting"), "reason": error.state, "retry_after_s": 2}
+        except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
+            result = {"state": "waiting", "reason": "unavailable", "retry_after_s": 5}
+        return JSONResponse(result, headers=PRIVATE)
+
+    def open_stream(body: OpenRequest, actor: Actor = actor_dependency):
+        try:
+            return JSONResponse(control.open(actor, body), headers=PRIVATE)
+        except HTTPException:
+            raise
+        except Unavailable:
+            raise denied(409) from None
+        except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
+            raise denied(503) from None
+
+    return [
+        {"path": "/capabilities", "endpoint": capabilities, "methods": ["GET"], "auth": "bear"},
+        {"path": "/status", "endpoint": status, "methods": ["POST"], "auth": "bear"},
+        {"path": "/open", "endpoint": open_stream, "methods": ["POST"], "auth": "bear"},
+    ]

@@ -1,0 +1,204 @@
+"""Ticket-only data plane. Never forward MoviePilot login credentials to qB."""
+
+import secrets
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from fastapi import Depends, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+from .index import Gap, lookup
+from .source import TorrentSource, Unavailable, parse_range
+
+PRIVATE = {"Cache-Control": "private, no-store, no-transform"}
+RANGES = {**PRIVATE, "Accept-Ranges": "bytes"}
+
+
+class GapRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_id: str = Field(min_length=1, max_length=128)
+    offset_bytes: int = Field(ge=0, lt=2**63)
+    playable_until_ms: int = Field(ge=0, lt=2**53)
+    video_stream_index: int = Field(ge=0, lt=64)
+    audio_stream_index: int | None = Field(default=None, ge=0, lt=64)
+    max_skip_ms: int = Field(ge=1, le=10000)
+
+
+@dataclass(eq=False, repr=False)
+class Session:
+    source_id: str
+    source: TorrentSource
+    authorized: Callable[[], bool]
+    session_id: str = field(default_factory=lambda: secrets.token_urlsafe(24))
+    reads: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(6))
+    probes: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(1))
+    ticket: str = ""
+    expires: int = 0
+    request_id: str = ""
+
+    def receipt(self):
+        return {
+            "session_id": self.session_id,
+            "source_id": self.source_id,
+            "ticket": self.ticket,
+            "expires_at": self.expires,
+            "size_bytes": self.source.meta.size,
+        }
+
+
+def denied(code):
+    return HTTPException(code, headers=PRIVATE)
+
+
+class Tickets:
+    """Short lived in-memory grants. The control plane must authorize issuance and renewal."""
+
+    def __init__(self, enabled, ttl=300):
+        self.enabled = enabled
+        self.ttl = ttl
+        self.lock = threading.Lock()
+        self.sessions: dict[str, Session] = {}
+        self.closed = False
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.sessions.clear()
+
+    def issue(self, session: Session, request_id: str, renew: str | None = None):
+        if not self.enabled() or not session.authorized():
+            raise denied(403)
+        with self.lock:
+            if self.closed:
+                raise denied(403)
+            now = time.time()
+            self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
+            current = self.sessions.get(session.session_id)
+            if current is not None and current is not session:
+                raise denied(403)
+            if renew is not None and (renew != session.session_id or current is None):
+                raise denied(401)
+            if current and (request_id == session.request_id or renew is None):
+                return session.receipt()
+            if current is None and len(self.sessions) >= 4:
+                raise denied(429)
+            session.ticket = secrets.token_urlsafe(32)
+            session.request_id = request_id
+            session.expires = int(now) + self.ttl
+            self.sessions[session.session_id] = session
+            return session.receipt()
+
+    def active(self, session):
+        with self.lock:
+            return (
+                not self.closed
+                and self.enabled()
+                and self.sessions.get(session.session_id) is session
+                and session.expires > time.time()
+            )
+
+    def require(self, request: Request) -> Session:
+        if not self.enabled():
+            raise denied(403)
+        tokens = request.headers.getlist("x-trial-ticket")
+        if len(tokens) != 1 or not tokens[0].isascii() or not tokens[0]:
+            raise denied(401)
+        with self.lock:
+            if self.closed:
+                raise denied(403)
+            session = next(
+                (s for s in self.sessions.values() if secrets.compare_digest(tokens[0], s.ticket)), None
+            )
+            if session is None or session.expires <= time.time():
+                raise denied(401)
+        try:
+            allowed = session.authorized()
+        except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
+            raise denied(503) from None
+        if not allowed:
+            with self.lock:
+                self.sessions.pop(session.session_id, None)
+            raise denied(403)
+        return session
+
+
+def failure(exc, size):
+    state = exc.state
+    if state in ("moving", "pending"):
+        return Response(
+            status_code=503,
+            headers={
+                **PRIVATE,
+                "Retry-After": "1",
+                "X-Trial-State": state,
+            },
+        )
+    if state == "unsatisfiable":
+        return Response(status_code=416, headers={**RANGES, "Content-Range": f"bytes */{size}"})
+    status = {"gone": 410, "unsupported": 409, "bad_range": 400, "corrupt": 502}.get(state, 503)
+    return Response(status_code=status, headers=PRIVATE)
+
+
+def data_routes(tickets: Tickets):
+    ticket_dependency = Depends(tickets.require)
+
+    def stream(request: Request, session: Session = ticket_dependency):
+        source = session.source
+        size = source.meta.size
+        if not session.reads.acquire(blocking=False):
+            return Response(status_code=429, headers=PRIVATE)
+        try:
+            if request.method == "HEAD":
+                source.prefix()
+                return Response(headers={**RANGES, "Content-Length": str(size)})
+            ranges = request.headers.getlist("range")
+            if len(ranges) != 1:
+                raise Unavailable("bad_range")
+            start, stop = parse_range(ranges[0], size)
+            data = source.read(start, stop)
+            if not tickets.active(session):
+                return Response(status_code=403, headers=PRIVATE)
+            return Response(
+                data,
+                status_code=206,
+                media_type="application/octet-stream",
+                headers={
+                    **RANGES,
+                    "Content-Range": f"bytes {start}-{start + len(data) - 1}/{size}",
+                },
+            )
+        except Unavailable as exc:
+            return failure(exc, size)
+        except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
+            # Do not relay downloader exceptions (request URLs, credentials, paths).
+            return Response(status_code=503, headers=PRIVATE)
+        finally:
+            session.reads.release()
+
+    def gap(query: GapRequest, session: Session = ticket_dependency):
+        if query.source_id != session.source_id:
+            raise denied(403)
+        if not session.probes.acquire(blocking=False):
+            return JSONResponse({"state": "waiting", "retry_after_s": 1}, headers=PRIVATE)
+        try:
+            result = lookup(session.source, Gap(**query.model_dump(exclude={"source_id"})))
+            if not tickets.active(session):
+                return Response(status_code=403, headers=PRIVATE)
+            return JSONResponse({**result, "source_id": session.source_id}, headers=PRIVATE)
+        except Unavailable as exc:
+            return failure(exc, session.source.meta.size)
+        except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
+            return Response(status_code=503, headers=PRIVATE)
+        finally:
+            session.probes.release()
+
+    # MoviePilot's allow_anonymous suppresses its API Key fallback only. All three routes
+    # have a mandatory Depends(tickets.require), including when the plugin is disabled.
+    return [
+        {"path": "/stream", "endpoint": stream, "methods": ["GET"], "allow_anonymous": True},
+        {"path": "/stream", "endpoint": stream, "methods": ["HEAD"], "allow_anonymous": True},
+        {"path": "/gap", "endpoint": gap, "methods": ["POST"], "allow_anonymous": True},
+    ]

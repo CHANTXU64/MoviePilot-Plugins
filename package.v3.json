@@ -1,0 +1,17 @@
+{
+  "TrialStream": {
+    "name": "TV 边下边播",
+    "description": "供 MoviePilot-TV 试看管理员本人新建的 qB 单文件视频任务，支持缺块等待和自动跳过小缺口。",
+    "version": "0.1.0",
+    "author": "MoviePilot-TV",
+    "level": 2,
+    "labels": [
+      "下载管理",
+      "媒体播放"
+    ],
+    "system_version": "==3.4.1",
+    "history": {
+      "v0.1.0": "标准版 MP v3.4.1 的单集试看实验插件，配合支持边下边播的 MoviePilot-TV 测试版使用。"
+    }
+  }
+}
