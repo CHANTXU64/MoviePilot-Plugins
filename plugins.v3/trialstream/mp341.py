@@ -53,12 +53,12 @@ _LOGIN = Depends(verify_token)
 
 
 class Plugin:
-    plugin_name = "TV 边下边播"
-    plugin_desc = "仅允许管理员本人试看新建的单文件 qB 任务。"
+    plugin_name = "边下边播"
+    plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.1"
-    plugin_author = "MoviePilot-TV"
-    author_url = ""
+    plugin_version = "0.1.2"
+    plugin_author = "CHANTXU64"
+    author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
     plugin_order = 50
     auth_level = 2

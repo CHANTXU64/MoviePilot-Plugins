@@ -31,7 +31,7 @@ class Target(BaseModel):
     @field_validator("created_at", mode="before")
     @classmethod
     def local_subscription_date(cls, value):
-        # A subscription timestamp is in MP's local timezone. Do not use the TV's timezone.
+        # A subscription timestamp is in MP's local timezone. Do not use the client's timezone.
         if isinstance(value, str):
             return int(time.mktime(time.strptime(value, "%Y-%m-%d %H:%M:%S")))
         return value

@@ -121,7 +121,7 @@ def settings_form(downloaders, local_dirs, mode, previous):
     default = names[0] if len(names) == 1 else ""
     model = {"enabled": False, "downloader": default, "mapping_mode": mode, "mounts": ""}
     fields = [
-        {"component": "VSwitch", "props": {"model": "enabled", "label": "启用 TV 边下边播"}},
+        {"component": "VSwitch", "props": {"model": "enabled", "label": "启用边下边播"}},
         {
             "component": "VSelect",
             "props": {
@@ -131,7 +131,7 @@ def settings_form(downloaders, local_dirs, mode, previous):
                     {"title": name + ("（默认）" if conf.default else ""), "value": name}
                     for name, conf in downloaders.items()
                 ],
-                "hint": "请选择 TV 试看任务实际使用的下载器。",
+                "hint": "请选择单集试看任务实际使用的下载器。",
                 "persistent-hint": len(names) > 1,
                 "placeholder": "请选择已启用的下载器",
                 "no-data-text": "没有可选的 qBittorrent 下载器",
