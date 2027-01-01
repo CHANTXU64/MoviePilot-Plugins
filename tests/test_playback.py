@@ -12,7 +12,7 @@ from unittest.mock import patch
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from trialstream.control import Actor, Binding, Control, Entry, Target, control_routes
-from trialstream.source import Mount, TorrentSource, Unavailable
+from trialstream.source import Mount, Snapshot, TorrentSource, Unavailable
 from trialstream.stream import Session, data_routes
 
 
@@ -139,6 +139,48 @@ class PlaybackTests(unittest.TestCase):
         reply = self.read(self.first)
         self.assertEqual(reply.headers["x-trial-state"], "moving")
         self.assertNotIn("x-trial-move", reply.headers)
+
+    def test_status_and_fresh_open_wait_but_renewal_survives_a_stall(self):
+        entry = next(iter(self.control.entries.values()))
+        entry.duration = 2400
+        payload = self.client.post("/status", json=self.request["target"]).json()
+        self.assertEqual(payload["state"], "startable")
+        self.assertEqual(payload["minimum_duration_s"], 0)
+        self.states[1] = 1
+        self.row["dlspeed"] = 0
+        self.source.progress(force=True)
+        waiting = self.client.post("/status", json=self.request["target"]).json()
+        self.assertEqual(waiting["state"], "waiting")
+        self.assertEqual(waiting["reason"], "stalled")
+        start = self.client.post("/open", json={**self.request, "request_id": "late"})
+        self.assertEqual(start.status_code, 409)
+        renewal = self.issue("renew", session_id=self.first["session_id"])
+        self.assertEqual(renewal["session_id"], self.first["session_id"])
+        self.states[1] = 2
+        self.assertNotEqual(self.issue("later")["session_id"], self.first["session_id"])
+
+    def test_fresh_open_rechecks_client_runtime_after_speed_drops(self):
+        entry = next(iter(self.control.entries.values()))
+        entry.duration = 2400
+        mb = 1_000_000
+        meta = SimpleNamespace(size=2400 * mb, piece_size=mb)
+
+        def progress(t, count, speed):
+            states = bytes([2] * count + [0] * (2400 - count))
+            return Snapshot(states, (), t, True, True, True, int(speed * mb))
+
+        for t in range(0, 31, 3):
+            forecast = entry.history.assess(progress(t, 60 + 2*t, 2), meta, 2400)
+        self.assertLess(forecast.minimum_duration_s, 1800)
+        slower = progress(31, 121, 1.5)
+        with patch.object(self.source, "meta", meta), patch.object(self.source, "progress", return_value=slower):
+            body = {**self.request, "request_id": "late", "duration_limit_s": 1800}
+            self.assertEqual(self.client.post("/open", json=body).status_code, 409)
+            self.assertEqual(self.issue("renew", session_id=self.first["session_id"],
+                                        duration_limit_s=1800)["session_id"], self.first["session_id"])
+            self.assertTrue(self.issue("no-limit")["session_id"])
+            entry.duration = 1800
+            self.assertEqual(self.client.post("/open", json={**body, "duration_limit_s": 2400}).status_code, 409)
 
     def test_probe_reports_contiguous_prefix_without_crossing_holes(self):
         headers = {"X-Trial-Ticket": self.first["ticket"], "Range": "bytes=3-3"}

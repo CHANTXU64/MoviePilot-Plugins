@@ -16,7 +16,7 @@ from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from .control import Actor, Control, control_routes, resolve
+from .control import VERSION, Actor, Control, control_routes, resolve
 from .diagnostics import panel_checks, requirements
 from .settings import panel_model, panel_options, resolve_mounts
 from .stream import PRIVATE, data_routes, denied
@@ -78,7 +78,7 @@ class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.8"
+    plugin_version = VERSION
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
@@ -108,9 +108,10 @@ class Plugin:
         def mounts(conf):
             return resolve_mounts(config, conf, _local_dirs)
 
-        self._requested = bool(
-            config.get("enabled") is True and name and get_app_version() == "v3.4.1" and not self.is_clone
-        )
+        supported = get_app_version() == "v3.4.1" and not self.is_clone
+        enabled = config.get("enabled") is True
+        self._requested = bool(supported and enabled and name)
+        self._incompatibility = "unsupported" if not supported else "configuration" if enabled else "disabled"
 
         def connection():
             service = _service(name)
@@ -208,7 +209,7 @@ class Plugin:
         if self._control is None:
             self.init_plugin()
         return [
-            *control_routes(self._control, self._current),
+            *control_routes(self._control, self._current, self._incompatibility),
             *data_routes(self._control.tickets),
             {"path": "/check", "endpoint": self._panel, "methods": ["POST"], "auth": "bear"},
         ]

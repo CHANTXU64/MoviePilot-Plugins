@@ -131,6 +131,11 @@ class Snapshot:
     updated: float
     sequential: bool | None
     first_last: bool | None
+    downloading: bool = False
+    speed: int | None = None
+    active: int | None = None
+    eta: int | None = None
+    availability: float | None = None
 
 
 class TorrentSource:
@@ -214,12 +219,20 @@ class TorrentSource:
             self._clear()
         seq = row.get("seq_dl")
         ends = row.get("f_l_piece_prio")
+        def counter(key):
+            value = row.get(key)
+            return value if type(value) is int and 0 <= value < 2**63 else None
+
+        availability = row.get("availability")
         self._snapshot = Snapshot(
             bytes(values),
             paths,
             time.monotonic(),
             seq if type(seq) is bool else None,
             ends if type(ends) is bool else None,
+            row.get("state") in ("downloading", "forcedDL"),
+            counter("dlspeed"), counter("time_active"), counter("eta"),
+            availability if type(availability) in (int, float) else None,
         )
         return self._snapshot
 
@@ -243,6 +256,10 @@ class TorrentSource:
         with self._lock:
             self._gone = True
             self._clear()
+
+    def progress(self, *, force=False) -> Snapshot:
+        with self._lock:
+            return self._refresh(force)
 
     def prefix(self, *, force=False):
         with self._lock:

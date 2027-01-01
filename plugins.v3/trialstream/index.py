@@ -116,7 +116,7 @@ class VerifiedIO:
         )
 
 
-def startup(source: TorrentSource) -> int | None:
+def inspect_startup(source: TorrentSource) -> tuple[int, float | None] | None:
     """Return the single primary video stream index, not a promise of first frame."""
     if source.prefix() < min(MIB, source.meta.size):
         return None
@@ -131,10 +131,22 @@ def startup(source: TorrentSource) -> int | None:
             first = next(container.demux(video))
             reader.check()
             if first.is_keyframe and first.size and not first.is_corrupt:
-                return video.index
+                # Prefer the video timeline. An unusually long subtitle track can
+                # inflate container.duration and understate the required download rate.
+                lengths = []
+                if container.duration and container.duration > 0:
+                    lengths.append(container.duration / av.time_base)
+                if video.duration and video.duration > 0 and video.time_base:
+                    lengths.append(float(video.duration * video.time_base))
+                return video.index, min(lengths, default=None)
     except (NoIndex, av.FFmpegError, StopIteration, ValueError, OverflowError):
         return None
     return None
+
+
+def startup(source: TorrentSource) -> int | None:
+    probe = inspect_startup(source)
+    return probe[0] if probe else None
 
 
 @dataclass(frozen=True)

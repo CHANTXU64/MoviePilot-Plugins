@@ -59,6 +59,25 @@ class AdapterTests(unittest.TestCase):
             action(*args)
         self.assertEqual(error.exception.status_code, expected)
 
+    def test_capability_distinguishes_disabled_configuration_and_available(self):
+        def capability():
+            route = next(r for r in self.plugin.get_api() if r["path"] == "/capabilities")
+            return json.loads(route["endpoint"](self.current()).body)
+
+        ready = capability()
+        self.assertTrue(ready["eligible"])
+        self.assertEqual(ready["plugin_version"], "0.1.9")
+        self.assertIsNone(ready["reason"])
+        self.conf.config["sequentail"] = False
+        self.assertEqual(capability()["reason"], "configuration")
+        self.plugin.init_plugin(dict(self.config, enabled=False))
+        self.assertEqual(capability()["reason"], "disabled")
+        self.plugin.init_plugin({"enabled": True})
+        self.assertEqual(capability()["reason"], "configuration")
+        with patch.object(mp341, "get_app_version", return_value="v3.5.0"):
+            self.plugin.init_plugin(self.config)
+            self.assertEqual(capability()["reason"], "unsupported")
+
     def test_temporary_preferences_timeout_does_not_revoke_existing_tickets(self):
         self.current()
         tickets = self.plugin._control.tickets

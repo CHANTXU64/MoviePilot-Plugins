@@ -6,16 +6,20 @@ import secrets
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .index import startup
+from .forecast import DownloadHistory
+from .index import inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
+
+
+VERSION = "0.1.9"
 
 
 class Target(BaseModel):
@@ -52,6 +56,7 @@ class OpenRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
     source_id: str = Field(min_length=1, max_length=128)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    duration_limit_s: int | None = Field(default=None, ge=1, le=86400)
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,8 @@ class Entry:
     session: Session
     touched: float
     video: int | None = None
+    history: DownloadHistory = field(default_factory=DownloadHistory)
+    duration: float | None = None
 
 
 class Control:
@@ -276,9 +283,14 @@ class Control:
                 raise Unavailable("gone")
             entry.touched = now
             source = session.source
+            snap = source.progress()
             prefix = source.prefix()
-            entry.video = startup(source)
-            ready = entry.video is not None
+            if entry.video is None or entry.duration is None:
+                probe = inspect_startup(source)
+                if probe is not None:
+                    entry.video, entry.duration = probe
+            forecast = entry.history.assess(snap, source.meta, entry.duration)
+            ready = entry.video is not None and forecast.ready
             return {
                 "state": "startable" if ready else "waiting",
                 "source_id": session.source_id,
@@ -286,7 +298,9 @@ class Control:
                 "size_bytes": source.meta.size,
                 "video_stream_index": entry.video,
                 "retry_after_s": 2,
-                "reason": None if ready else "pending",
+                "duration_s": entry.duration,
+                "minimum_duration_s": forecast.minimum_duration_s,
+                "reason": None if ready else forecast.reason or "pending",
             }
         finally:
             self.lock.release()
@@ -301,14 +315,23 @@ class Control:
                 raise denied(409)
             session = entry.session
             try:
-                session.source.prefix(force=True)
+                snap = session.source.progress(force=True)
             except MovingTorrent:
                 # Only an unexpired player bound to this task can renew during a move.
                 # Tickets.issue rechecks the owner, session and downloader bindings.
                 if request.session_id is None:
                     raise
-            if request.session_id is None and startup(session.source) != entry.video:
-                raise denied(409)
+            if request.session_id is None:
+                # Revalidate a stale card when starting, never revoke a running player
+                # just because a new playback would need to wait.
+                forecast = entry.history.assess(snap, session.source.meta, entry.duration)
+                if not forecast.ready or (
+                    request.duration_limit_s is not None
+                    and (forecast.minimum_duration_s is None or forecast.minimum_duration_s > request.duration_limit_s)
+                ):
+                    raise denied(409)
+                if startup(session.source) != entry.video:
+                    raise denied(409)
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
             return {**receipt, "video_stream_index": entry.video, "handoff": self.transfers is not None}
 
@@ -342,7 +365,7 @@ class Control:
         }
 
 
-def control_routes(control, current):
+def control_routes(control, current, unavailable_reason=None):
     actor_dependency = Depends(current)
 
     def capabilities(actor: Actor = actor_dependency):
@@ -350,6 +373,8 @@ def control_routes(control, current):
         return JSONResponse(
             {
                 "protocol_version": 1,
+                "plugin_version": VERSION,
+                "reason": None if enabled else (unavailable_reason or "disabled"),
                 "enabled": enabled,
                 "eligible": enabled,
                 "downloaders": [control.name] if enabled else [],
