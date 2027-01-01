@@ -262,7 +262,7 @@ class Control:
         try:
             now = time.monotonic()
             for key, entry in list(self.entries.items()):
-                if now - entry.touched > 90 and entry.session.expires <= time.time():
+                if now - entry.touched > 90 and not self.tickets.has_players(entry.session):
                     entry.session.source.retire()
                     del self.entries[key]
             if binding not in self.entries:
@@ -303,8 +303,6 @@ class Control:
             session.source.prefix(force=True)
             if request.session_id is None and startup(session.source) != entry.video:
                 raise denied(409)
-            if request.session_id is not None and session.session_id != request.session_id:
-                raise denied(403)
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
             return {**receipt, "video_stream_index": entry.video, "handoff": self.transfers is not None}
 
@@ -316,9 +314,9 @@ class Control:
             entry = self.entries.get(binding)
             if not entry or self.transfers is None:
                 raise denied(409)
-            session = entry.session
-            if session.source_id != request.source_id or session.session_id != request.session_id:
+            if entry.session.source_id != request.source_id:
                 raise denied(403)
+            session = self.tickets.player(entry.session, request.session_id)
         if not self.tickets.active(session) or not session.authorized():
             raise denied(403)
         meta = session.source.meta

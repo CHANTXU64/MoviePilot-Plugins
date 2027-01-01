@@ -140,7 +140,6 @@ class TorrentSource:
         self._snapshot = None
         self._gone = False
         self._identity = None
-        self._missing_since = None
         row = self._row(infohash)
         self.meta = Metadata.load(client, infohash, row)
 
@@ -266,12 +265,11 @@ class TorrentSource:
                 except FileNotFoundError:
                     continue
             if not found:
+                # qB may still be moving the same task, or a mount may be catching up.
+                # Refresh its identity and both file names again on the next request.
                 self._snapshot = None
-                self._missing_since = self._missing_since or time.monotonic()
-                if time.monotonic() - self._missing_since < 5:
-                    raise Unavailable("moving")
-                self._gone = True
-                raise Unavailable("gone")
+                self._clear()
+                raise Unavailable("moving")
             _require(len(found) == 1, "unavailable")
             st = os.fstat(found[0])
             _require(stat.S_ISREG(st.st_mode) and st.st_size <= self.meta.size, "unavailable")
@@ -279,7 +277,6 @@ class TorrentSource:
             if identity != self._identity:
                 self._clear()
                 self._identity = identity
-            self._missing_since = None
             return found.pop()
         except OSError:
             raise Unavailable("unavailable") from None
@@ -330,10 +327,12 @@ class TorrentSource:
         m = self.meta
         snap = self._refresh()
         index = start // m.piece_size
-        if snap.states[index] != 2:
-            raise Unavailable("pending")
         fd = self._open(snap)
         try:
+            # A recheck can mark every piece missing after MP has moved the file.
+            # Only report a download gap while the source is actually present.
+            if snap.states[index] != 2:
+                raise Unavailable("pending")
             result = bytearray()
             while start < stop and snap.states[index] == 2:
                 data = self._piece(fd, index)

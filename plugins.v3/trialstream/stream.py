@@ -37,7 +37,15 @@ class Session:
     probes: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(1))
     ticket: str = ""
     expires: int = 0
+    opening_id: str = ""
     request_id: str = ""
+
+    def same_source(self, other):
+        return self.source is other.source and self.source_id == other.source_id
+
+    def new_playback(self):
+        # All players for a task share the reader and its concurrency limits, never credentials.
+        return Session(self.source_id, self.source, self.authorized, reads=self.reads, probes=self.probes)
 
     def receipt(self):
         return {
@@ -76,20 +84,44 @@ class Tickets:
                 raise denied(403)
             now = time.time()
             self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
-            current = self.sessions.get(session.session_id)
-            if current is not None and current is not session:
-                raise denied(403)
-            if renew is not None and (renew != session.session_id or current is None):
-                raise denied(401)
-            if current and (request_id == session.request_id or renew is None):
-                return session.receipt()
-            if current is None and len(self.sessions) >= 4:
-                raise denied(429)
+            if renew is not None:
+                current = self.sessions.get(renew)
+                if current is None:
+                    raise denied(401)
+                if not current.same_source(session):
+                    raise denied(403)
+                if current.request_id == request_id:
+                    return current.receipt()
+                session = current
+            else:
+                players = [s for s in self.sessions.values() if s.same_source(session)]
+                for player in players:
+                    if player.opening_id == request_id:
+                        return player.receipt()
+                # Control caps the number of sources at four. Bound the live grants separately
+                # so exiting and reopening an episode cannot exhaust the other sources' slots.
+                if len(players) >= 32:
+                    raise denied(429)
+                if session.ticket:
+                    session = session.new_playback()
+                session.opening_id = request_id
             session.ticket = secrets.token_urlsafe(32)
             session.request_id = request_id
             session.expires = int(now) + self.ttl
             self.sessions[session.session_id] = session
             return session.receipt()
+
+    def has_players(self, source):
+        with self.lock:
+            now = time.time()
+            return any(s.same_source(source) and s.expires > now for s in self.sessions.values())
+
+    def player(self, source, session_id):
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None or not session.same_source(source):
+                raise denied(403)
+            return session
 
     def active(self, session):
         with self.lock:

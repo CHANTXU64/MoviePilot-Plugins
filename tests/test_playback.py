@@ -1,0 +1,182 @@
+"""File lifetime, qB relocation and independent grants for a shared source."""
+
+import hashlib
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from trialstream.control import Actor, Binding, Control, Entry, Target, control_routes
+from trialstream.source import Mount, TorrentSource, Unavailable
+from trialstream.stream import Session, data_routes
+
+
+class PlaybackTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "ep.mp4.!qB"
+        self.path.write_bytes(b"abcdefgh")
+        digest = "1" * 40
+        self.row = {
+            "hash": digest,
+            "infohash_v1": digest,
+            "added_on": 1000,
+            "total_size": 8,
+            "state": "downloading",
+            "save_path": "/qb",
+            "content_path": "/qb/ep.mp4",
+        }
+        self.states = [2, 2]
+        qb = SimpleNamespace(
+            torrents_info=lambda **_: [self.row],
+            torrents_files=lambda **_: [
+                {"index": 0, "name": "ep.mp4", "priority": 1, "size": 8, "piece_range": [0, 1]}
+            ],
+            torrents_properties=lambda **_: {
+                "infohash_v1": digest,
+                "total_size": 8,
+                "piece_size": 4,
+                "pieces_num": 2,
+            },
+            torrents_piece_hashes=lambda **_: [
+                hashlib.sha1(block).hexdigest() for block in (b"abcd", b"efgh")
+            ],
+            torrents_piece_states=lambda **_: self.states,
+        )
+        self.source = TorrentSource(qb, digest, (Mount(PurePosixPath("/qb"), self.path.parent),))
+        self.target = Target(
+            history_id=1,
+            subscription_id=1,
+            created_at=1000,
+            media_source="themoviedb",
+            media_id="42",
+            season=1,
+            episode=1,
+            downloader="qB",
+        )
+        actor = Actor(1, "owner")
+        binding = Binding(actor, self.target, digest, 1000)
+        self.control = Control(lambda: True, "qB", None, lambda *_: binding, None, lambda _: [])
+        self.addCleanup(self.control.close)
+        self.control.entries[binding] = Entry(Session("src", self.source, lambda: True), time.monotonic(), 0)
+        startup = patch("trialstream.control.startup", return_value=0)
+        startup.start()
+        self.addCleanup(startup.stop)
+        app = FastAPI()
+        for route in control_routes(self.control, lambda: actor) + data_routes(self.control.tickets):
+            route.pop("allow_anonymous", None)
+            route.pop("auth", None)
+            app.add_api_route(**route)
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        self.request = {"target": self.target.model_dump(), "source_id": "src"}
+        self.first = self.issue("first")
+
+    def issue(self, request_id, **params):
+        result = self.client.post("/open", json={**self.request, "request_id": request_id, **params})
+        self.assertEqual(result.status_code, 200)
+        return result.json()
+
+    def read(self, grant):
+        return self.client.get("/stream", headers={"X-Trial-Ticket": grant["ticket"], "Range": "bytes=4-7"})
+
+    def test_missing_file_wins_over_recheck_and_real_hole_still_waits(self):
+        self.assertEqual(self.read(self.first).content, b"efgh")
+        self.states = [0, 0]
+        self.source.prefix(force=True)
+        pending = self.read(self.first)
+        self.assertEqual(pending.headers["x-trial-state"], "pending")
+        self.path.rename(self.path.parent / "organized.mp4")
+        for elapsed in (0, 6, 35):
+            with patch("trialstream.source.time") as clock:
+                clock.monotonic.return_value = 2000 + elapsed
+                reply = self.read(self.first)
+                self.assertEqual(reply.headers["x-trial-state"], "moving")
+                self.assertFalse(reply.content)
+
+    def test_pending_and_completed_reads_close_the_video_handle(self):
+        for state in (0, 2):
+            self.states[1] = state
+            self.source.prefix(force=True)
+            fd = os.open(self.path, os.O_RDONLY)
+            with patch.object(self.source, "_open", return_value=fd):
+                if state == 0:
+                    with self.assertRaisesRegex(Unavailable, "pending"):
+                        self.source.read(4, 8)
+                else:
+                    self.assertEqual(self.source.read(4, 8), b"efgh")
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+    def test_path_can_recover_after_five_seconds_but_recreated_task_cannot(self):
+        self.assertEqual(self.read(self.first).content, b"efgh")
+        moved = self.path.rename(self.path.parent / "in-transit")
+        for instant in (2000, 2006):
+            with patch("trialstream.source.time") as clock:
+                clock.monotonic.return_value = instant
+                self.assertEqual(self.read(self.first).headers["x-trial-state"], "moving")
+        moved.rename(self.path.parent / "ep.mp4")
+        self.assertEqual(self.read(self.first).content, b"efgh")
+        self.row["added_on"] += 1
+        self.assertEqual(
+            self.client.post("/open", json={**self.request, "request_id": "bad"}).status_code, 409
+        )
+        self.row["added_on"] -= 1
+        self.assertEqual(self.read(self.first).status_code, 410)
+
+    def test_new_opens_have_independent_lifetimes_and_retry_identity(self):
+        with patch("trialstream.stream.time", time=lambda: self.first["expires_at"] - 2):
+            other = self.issue("other")
+            self.assertNotEqual(self.first["session_id"], other["session_id"])
+            self.assertGreater(other["expires_at"], self.first["expires_at"] + 290)
+            self.assertEqual(other, self.issue("other"))
+            renewed = self.issue("renew", session_id=other["session_id"])
+            self.assertEqual(renewed, self.issue("renew", session_id=other["session_id"]))
+            self.assertEqual(renewed["session_id"], other["session_id"])
+            self.assertEqual(self.read(other).status_code, 401)
+            for grant in (self.first, renewed):
+                self.assertEqual(self.read(grant).content, b"efgh")
+                response = self.client.post(
+                    "/handoff", json={**self.request, "session_id": grant["session_id"]}
+                )
+                self.assertEqual(response.json(), {"state": "waiting"})
+            for i in range(5):
+                self.issue(f"reopen-{i}")
+            self.assertEqual(self.read(renewed).content, b"efgh")
+        with patch("trialstream.stream.time", time=lambda: self.first["expires_at"] + 5):
+            self.assertEqual(self.read(self.first).status_code, 401)
+            self.assertEqual(self.read(renewed).content, b"efgh")
+            entry = next(iter(self.control.entries.values()))
+            entry.touched -= 120
+            response = self.client.post("/status", json=self.request["target"])
+            self.assertEqual(response.json()["source_id"], "src")
+
+    def test_sessions_cannot_be_used_to_renew_or_handoff_another_source(self):
+        foreign = Session("another", self.source, lambda: True)
+        grant = self.control.tickets.issue(foreign, "first")
+        self.assertNotEqual(grant["session_id"], self.first["session_id"])
+        body = {**self.request, "session_id": grant["session_id"]}
+        self.assertEqual(self.client.post("/handoff", json=body).status_code, 403)
+        self.assertEqual(self.client.post("/open", json={**body, "request_id": "r"}).status_code, 403)
+        self.assertEqual(self.read(self.first).content, b"efgh")
+
+    def test_grant_limit_does_not_displace_clients_or_duplicate_reader_limits(self):
+        owner = next(iter(self.control.entries.values())).session
+        tickets = self.control.tickets
+        for i in range(31):
+            grant = tickets.issue(owner, str(i))
+            player = tickets.player(owner, grant["session_id"])
+            self.assertIs(owner.reads, player.reads)
+            self.assertIs(owner.probes, player.probes)
+        with self.assertRaises(HTTPException) as failure:
+            tickets.issue(owner, "excess")
+        self.assertEqual(failure.exception.status_code, 429)
+        self.assertEqual(self.issue("first"), self.first)
+        renewed = self.issue("renew", session_id=self.first["session_id"])
+        self.assertEqual(self.read(renewed).content, b"efgh")
