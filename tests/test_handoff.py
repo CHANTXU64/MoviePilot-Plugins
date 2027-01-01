@@ -4,6 +4,7 @@ import base64
 import hashlib
 import time
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from fastapi import FastAPI
@@ -95,6 +96,19 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(reply["piece_size"], 4)
         self.assertEqual(base64.b64decode(reply["piece_hashes"]), b"".join(self.hashes))
         self.assertNotIn("ticket", reply)
+
+    def test_expired_ticket_is_only_retained_for_authenticated_handoff(self):
+        expired = self.session.expires
+        with patch("trialstream.stream.time", time=lambda: expired + 1):
+            self.control.tickets.issue(self.session, "second")
+            self.assertEqual(self.post().json()["state"], "ready")
+            self.assertFalse(self.control.tickets.active(self.session))
+            self.assertEqual(self.client.get("/stream", headers={"X-Trial-Ticket": self.session.ticket}).status_code, 401)
+            self.allowed = False
+            self.assertEqual(self.post().status_code, 403)
+            self.allowed = True
+        with patch("trialstream.stream.time", time=lambda: expired + 45):
+            self.assertEqual(self.post().status_code, 403)
 
     def test_requires_same_live_session_and_owner(self):
         self.assertEqual(self.post(source_id="other").status_code, 403)

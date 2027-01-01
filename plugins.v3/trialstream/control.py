@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -19,7 +20,7 @@ from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
 
-VERSION = "0.1.9"
+VERSION = "0.1.10"
 
 
 class Target(BaseModel):
@@ -200,6 +201,8 @@ class Entry:
     touched: float
     video: int | None = None
     history: DownloadHistory = field(default_factory=DownloadHistory)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0
     duration: float | None = None
 
 
@@ -214,6 +217,7 @@ class Control:
         self.client = client
         self.transfers = transfers
         self.entries: dict[Binding, Entry] = {}
+        self.creating: set[Binding] = set()
         self.lock = threading.Lock()
 
     def close(self):
@@ -261,27 +265,63 @@ class Control:
 
         return Entry(Session(secrets.token_urlsafe(24), source, authorized), time.monotonic())
 
+    @contextmanager
+    def _entry(self, binding, *, create=False):
+        # Pin the entry before leaving the dictionary lock. Metadata, qB and
+        # demuxer I/O must never block another torrent's renewal or handoff.
+        now = time.monotonic()
+        retired = []
+        with self.lock:
+            if create:
+                for key, old in list(self.entries.items()):
+                    if not old.users and now - old.touched > 90 and not self.tickets.has_players(old.session):
+                        retired.append(self.entries.pop(key))
+            entry = self.entries.get(binding)
+            if entry is None:
+                if not create:
+                    raise denied(409)
+                if binding in self.creating or len(self.entries) + len(self.creating) >= 4:
+                    raise Unavailable("pending")
+                self.creating.add(binding)
+            else:
+                entry.users += 1
+                entry.touched = now
+        if entry is None:
+            try:
+                entry = self._create(binding)
+                with self.lock:
+                    if self.tickets.closed:
+                        raise denied(403)
+                    entry.users = 1
+                    self.entries[binding] = entry
+            finally:
+                with self.lock:
+                    self.creating.discard(binding)
+        try:
+            for old in retired:
+                old.session.source.retire()
+            if not entry.lock.acquire(blocking=not create):
+                raise Unavailable("pending")
+            try:
+                with self.lock:
+                    if self.entries.get(binding) is not entry:
+                        raise denied(409)
+                yield entry
+            finally:
+                entry.lock.release()
+        finally:
+            with self.lock:
+                entry.users -= 1
+
     def status(self, actor, target):
         binding = self._resolve(actor, target)
-        # Coalesce metadata creation and container probes. HTTP video reads do not take this lock.
-        if not self.lock.acquire(blocking=False):
-            raise Unavailable("pending")
-        try:
-            now = time.monotonic()
-            for key, entry in list(self.entries.items()):
-                if now - entry.touched > 90 and not self.tickets.has_players(entry.session):
-                    entry.session.source.retire()
-                    del self.entries[key]
-            if binding not in self.entries:
-                if len(self.entries) >= 4:
-                    raise Unavailable("pending")
-                self.entries[binding] = self._create(binding)
-            entry = self.entries[binding]
+        with self._entry(binding, create=True) as entry:
             session = entry.session
             if not session.authorized():
-                del self.entries[binding]
+                with self.lock:
+                    if self.entries.get(binding) is entry:
+                        del self.entries[binding]
                 raise Unavailable("gone")
-            entry.touched = now
             source = session.source
             snap = source.progress()
             prefix = source.prefix()
@@ -302,14 +342,11 @@ class Control:
                 "minimum_duration_s": forecast.minimum_duration_s,
                 "reason": None if ready else forecast.reason or "pending",
             }
-        finally:
-            self.lock.release()
 
     def open(self, actor, request):
         binding = self._resolve(actor, request.target)
-        with self.lock:
-            entry = self.entries.get(binding)
-            if not entry or entry.session.source_id != request.source_id:
+        with self._entry(binding) as entry:
+            if entry.session.source_id != request.source_id:
                 raise denied(409)
             if entry.video is None:
                 raise denied(409)
@@ -329,7 +366,8 @@ class Control:
                     request.duration_limit_s is not None
                     and (forecast.minimum_duration_s is None or forecast.minimum_duration_s > request.duration_limit_s)
                 ):
-                    raise denied(409)
+                    # No ticket was issued. Only this conflict is safe to retry at start.
+                    raise HTTPException(409, headers={**PRIVATE, "Retry-After": "1"})
                 if startup(session.source) != entry.video:
                     raise denied(409)
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
@@ -346,14 +384,14 @@ class Control:
             if entry.session.source_id != request.source_id:
                 raise denied(403)
             session = self.tickets.player(entry.session, request.session_id)
-        if not self.tickets.active(session) or not session.authorized():
+        if not self.tickets.active(session, handoff=True) or not session.authorized():
             raise denied(403)
         meta = session.source.meta
         file = transferred_file(binding, meta, self.transfers(binding.infohash))
         if file is None:
             return {"state": "waiting"}
         hashes = base64.b64encode(b"".join(meta.digests)).decode("ascii")
-        if not self.tickets.active(session) or not session.authorized():
+        if not self.tickets.active(session, handoff=True) or not session.authorized():
             raise denied(403)
         return {
             "state": "ready",

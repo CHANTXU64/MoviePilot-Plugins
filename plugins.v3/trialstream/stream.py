@@ -64,6 +64,10 @@ def denied(code):
 class Tickets:
     """Short lived in-memory grants. The control plane must authorize issuance and renewal."""
 
+    # MP-authenticated handoff may finish just after the data ticket expires.
+    # A retained session cannot be renewed or used for video or gap requests.
+    HANDOFF_SECONDS = 45
+
     def __init__(self, enabled, ttl=300):
         self.enabled = enabled
         self.ttl = ttl
@@ -83,10 +87,10 @@ class Tickets:
             if self.closed:
                 raise denied(403)
             now = time.time()
-            self.sessions = {k: v for k, v in self.sessions.items() if v.expires > now}
+            self.sessions = {k: v for k, v in self.sessions.items() if v.expires + self.HANDOFF_SECONDS > now}
             if renew is not None:
                 current = self.sessions.get(renew)
-                if current is None:
+                if current is None or current.expires <= now:
                     raise denied(401)
                 if not current.same_source(session):
                     raise denied(403)
@@ -96,12 +100,16 @@ class Tickets:
             else:
                 players = [s for s in self.sessions.values() if s.same_source(session)]
                 for player in players:
-                    if player.opening_id == request_id:
+                    if player.opening_id == request_id and player.expires > now:
                         return player.receipt()
                 # Control caps the number of sources at four. Bound the live grants separately
                 # so exiting and reopening an episode cannot exhaust the other sources' slots.
                 if len(players) >= 32:
-                    raise denied(429)
+                    # Retained metadata must not consume a live playback slot.
+                    oldest = min(players, key=lambda player: player.expires)
+                    if oldest.expires > now:
+                        raise denied(429)
+                    del self.sessions[oldest.session_id]
                 if session.ticket:
                     session = session.new_playback()
                 session.opening_id = request_id
@@ -114,7 +122,7 @@ class Tickets:
     def has_players(self, source):
         with self.lock:
             now = time.time()
-            return any(s.same_source(source) and s.expires > now for s in self.sessions.values())
+            return any(s.same_source(source) and s.expires + self.HANDOFF_SECONDS > now for s in self.sessions.values())
 
     def player(self, source, session_id):
         with self.lock:
@@ -123,13 +131,13 @@ class Tickets:
                 raise denied(403)
             return session
 
-    def active(self, session):
+    def active(self, session, *, handoff=False):
         with self.lock:
             return (
                 not self.closed
                 and self.enabled()
                 and self.sessions.get(session.session_id) is session
-                and session.expires > time.time()
+                and session.expires + (self.HANDOFF_SECONDS if handoff else 0) > time.time()
             )
 
     def require(self, request: Request) -> Session:

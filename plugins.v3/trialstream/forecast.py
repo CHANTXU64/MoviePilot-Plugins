@@ -101,7 +101,7 @@ class DownloadHistory:
         missing = 0
         required = 0
         for number, run in enumerate(_MISSING.finditer(states)):
-            # This path runs under the shared control lock. A highly fragmented
+            # This path runs under the per-torrent lock. A highly fragmented
             # torrent does not support a credible sequential delivery forecast.
             if number >= 4096:
                 return Forecast(False, "fragmented")

@@ -242,6 +242,7 @@ function createPanel({ h, ref, resolveComponent, onMounted, onBeforeUnmount }) {
         const current = data && draft.value.downloader === data.model.downloader
         const blocked = !current || data.fixes.length > 0 || !!error.value
         const dirty = draft.value && JSON.stringify(draft.value) !== baseline
+        const canDisable = current && data.fixes.length > 0 && draft.value.enabled
         const body = []
         if (error.value) body.push(alert('error', error.value))
         if (saved.value && !error.value) body.push(alert('success', '插件配置已保存。'))
@@ -311,9 +312,9 @@ function createPanel({ h, ref, resolveComponent, onMounted, onBeforeUnmount }) {
                 variant: 'flat',
                 color: 'primary',
                 loading: saving.value,
-                disabled: !data || checking.value || !!error.value || !dirty,
+                disabled: !data || checking.value || !!error.value || (!dirty && !canDisable),
               },
-              blocked && draft.value?.enabled ? '保存并停用' : '保存',
+              canDisable ? '保存并停用' : '保存',
             ),
           ]),
         ])

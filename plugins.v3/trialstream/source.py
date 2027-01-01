@@ -98,7 +98,9 @@ class Metadata:
         item = files[0]
         _require(item.get("index") == 0 and _positive(item.get("priority")))
         name = item.get("name")
-        _require(isinstance(name, str) and "/" not in name and "\\" not in name and "\0" not in name)
+        _require(isinstance(name, str) and "\\" not in name and not any(ord(c) < 32 for c in name))
+        # qB may wrap the sole file in a release folder or a Subfolder layout.
+        _require(all(part not in ("", ".", "..") for part in name.split("/")))
         _require(PurePosixPath(name).suffix.lower() in (".mkv", ".mp4"))
         size = _positive(item.get("size"))
         props = client.torrents_properties(torrent_hash=infohash)
@@ -197,16 +199,18 @@ class TorrentSource:
         _require(isinstance(raw, str) and raw and "\0" not in raw)
         actual = PurePosixPath(raw)
         _require(actual.is_absolute() and ".." not in actual.parts)
-        _require(actual.name in (m.name, m.name + ".!qB"), "gone")
-        _require(
-            actual.parent
-            in {
-                PurePosixPath(row[key])
-                for key in ("download_path", "save_path")
-                if isinstance(row.get(key), str) and row[key]
-            }
-        )
-        paths = (actual.parent / m.name, actual.parent / (m.name + ".!qB"))
+        _require(actual.name in (PurePosixPath(m.name).name, PurePosixPath(m.name).name + ".!qB"), "gone")
+        _require(str(actual) == raw and not raw.startswith("//"))
+        # Require the exact file reported by torrents/files, not just a common prefix.
+        for key in ("download_path", "save_path"):
+            if not isinstance(row.get(key), str) or not row[key]:
+                continue
+            root = PurePosixPath(row[key])
+            paths = (root / m.name, root / (m.name + ".!qB"))
+            if root.is_absolute() and ".." not in root.parts and actual in paths:
+                break
+        else:
+            raise Unavailable("unsupported")
         values = self._client.torrents_piece_states(torrent_hash=m.infohash)
         _require(
             len(values) == len(m.digests) and all(type(x) is int and x in (0, 1, 2) for x in values),
@@ -348,22 +352,23 @@ class TorrentSource:
         m = self.meta
         _require(0 <= start < stop <= m.size, "unsatisfiable")
         stop = min(stop, start + MAX_REPLY)
-        with self._lock:
-            try:
-                return self._read_locked(start, stop)
-            except Unavailable as error:
-                if error.state != "mismatch":
-                    raise
-            # A just-completed piece may not yet be visible on this mount.
-            # Refresh the task and reopen by path before the single retry.
-            try:
-                return self._read_locked(start, stop)
-            except Unavailable as error:
-                if error.state != "mismatch":
-                    raise
-                self._gone = True
-                self._clear()
-                raise Unavailable("corrupt") from None
+        # A mount may lag qB. Never sleep with a file open or the source locked.
+        delays = (0, 0.1, 0.2)
+        for attempt, delay in enumerate(delays, 1):
+            if delay:
+                time.sleep(delay)
+            with self._lock:
+                if delay:
+                    self._snapshot = None
+                try:
+                    return self._read_locked(start, stop)
+                except Unavailable as error:
+                    if error.state != "mismatch":
+                        raise
+                    if attempt == len(delays):
+                        self._gone = True
+                        self._clear()
+                        raise Unavailable("corrupt") from None
 
     def _read_locked(self, start, stop):
         m = self.meta

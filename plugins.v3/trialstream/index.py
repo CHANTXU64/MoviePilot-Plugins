@@ -78,7 +78,9 @@ class VerifiedIO:
                 raise NoIndex
             length = int.from_bytes(header[:4], "big")
             width = 8
-            if length == 1:
+            if length == 0:
+                length = size - start
+            elif length == 1:
                 extended = self.read(8)
                 if len(extended) != 8:
                     raise NoIndex
@@ -234,7 +236,10 @@ def _landing(container, reader, query, begin, end):
     first, last = {}, {}
     for packet in container.demux(*tracks):
         reader.check()
-        if packet.pos is None or not position <= packet.pos < end or packet.is_corrupt:
+        # Interleaved audio may precede the selected video keyframe by a few KiB.
+        # Keep both streams inside the same contiguous verified island.
+        lower = position if packet.stream.index == video.index else begin
+        if packet.pos is None or not lower <= packet.pos < end or packet.is_corrupt:
             return None
         if packet.pts is None or not packet.time_base or not packet.size or packet.pos + packet.size > end:
             return None

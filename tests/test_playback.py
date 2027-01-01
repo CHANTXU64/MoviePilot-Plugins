@@ -3,6 +3,7 @@
 import hashlib
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path, PurePosixPath
@@ -33,7 +34,7 @@ class PlaybackTests(unittest.TestCase):
             "content_path": "/qb/ep.mp4",
         }
         self.states = [2, 2]
-        qb = SimpleNamespace(
+        self.qb = qb = SimpleNamespace(
             torrents_info=lambda **_: [self.row],
             torrents_files=lambda **_: [
                 {"index": 0, "name": "ep.mp4", "priority": 1, "size": 8, "piece_range": [0, 1]}
@@ -100,6 +101,60 @@ class PlaybackTests(unittest.TestCase):
                 self.assertEqual(reply.headers["x-trial-state"], "moving")
                 self.assertFalse(reply.content)
 
+    def test_wrapped_file_matches_exact_root_and_never_follows_links(self):
+        folder = self.path.parent / "Package"
+        folder.mkdir()
+        self.path.rename(folder / self.path.name)
+        self.row.update(download_path="/partial", content_path="/partial/Package/ep.mp4.!qB")
+        mount = Mount(PurePosixPath("/partial"), self.path.parent)
+        original = self.qb.torrents_files()[0]
+        def source(name):
+            self.qb.torrents_files = lambda **_: [dict(original, name=name)]
+            return TorrentSource(self.qb, self.row["hash"], (mount,))
+        self.assertEqual(source("Package/ep.mp4").read(0, 8), b"abcdefgh")
+        for name in ["../ep.mp4", "./ep.mp4", "a//ep.mp4", "/Package/ep.mp4", "a/../Package/ep.mp4",
+                     "Other/ep.mp4", "Package/./ep.mp4", "ep.mp4"]:
+            with self.subTest(name=name), self.assertRaises(Unavailable):
+                source(name).read(0, 8)
+        (self.path.parent / "Alias").symlink_to(folder)
+        self.row["content_path"] = "/partial/Alias/ep.mp4"
+        with self.assertRaises(Unavailable):
+            source("Alias/ep.mp4").read(0, 8)
+
+    def test_mount_lag_rechecks_without_holding_source_lock(self):
+        self.path.write_bytes(b"abcdxxxx")
+        delays = []
+        def lag(delay):
+            self.assertFalse(self.source._lock.locked())
+            delays.append(delay)
+            if len(delays) == 2:
+                self.path.write_bytes(b"abcdefgh")
+        with patch("trialstream.source.time.sleep", side_effect=lag):
+            self.assertEqual(self.read(self.first).content, b"efgh")
+        self.assertEqual(delays, [0.1, 0.2])
+
+    def test_slow_creation_does_not_delay_another_sources_renewal(self):
+        original = next(iter(self.control.entries))
+        second = original.target.model_copy(update={"history_id": 2})
+        self.control.resolve_binding = lambda actor, target: Binding(actor, target, original.infohash, 1000)
+        started, release = threading.Event(), threading.Event()
+        def slow_create(binding):
+            started.set()
+            release.wait(3)
+            raise Unavailable("pending")
+        with patch.object(self.control, "_create", side_effect=slow_create):
+            worker = threading.Thread(target=lambda: self.client.post("/status", json=second.model_dump()))
+            worker.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertFalse(self.control.lock.locked())
+                self.issue("renew", session_id=self.first["session_id"])
+                self.assertTrue(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(self.control.creating)
+
     def test_pending_and_completed_reads_close_the_video_handle(self):
         for state in (0, 2):
             self.states[1] = state
@@ -154,6 +209,7 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(waiting["reason"], "stalled")
         start = self.client.post("/open", json={**self.request, "request_id": "late"})
         self.assertEqual(start.status_code, 409)
+        self.assertEqual(start.headers["Retry-After"], "1")
         renewal = self.issue("renew", session_id=self.first["session_id"])
         self.assertEqual(renewal["session_id"], self.first["session_id"])
         self.states[1] = 2
@@ -251,6 +307,20 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.client.post("/handoff", json=body).status_code, 403)
         self.assertEqual(self.client.post("/open", json={**body, "request_id": "r"}).status_code, 403)
         self.assertEqual(self.read(self.first).content, b"efgh")
+
+    def test_handoff_retention_does_not_extend_renewal_or_limit_fresh_opens(self):
+        owner = next(iter(self.control.entries.values())).session
+        tickets = self.control.tickets
+        deadline = self.first["expires_at"]
+        for i in range(31):
+            tickets.issue(owner, str(i))
+        with patch("trialstream.stream.time", time=lambda: deadline + 1):
+            with self.assertRaises(HTTPException) as refused:
+                tickets.issue(owner, "expired", self.first["session_id"])
+            self.assertEqual(refused.exception.status_code, 401)
+            replacement = tickets.issue(owner, "first")
+            self.assertNotEqual(replacement["ticket"], self.first["ticket"])
+            self.assertEqual(len(tickets.sessions), 32)
 
     def test_grant_limit_does_not_displace_clients_or_duplicate_reader_limits(self):
         owner = next(iter(self.control.entries.values())).session
