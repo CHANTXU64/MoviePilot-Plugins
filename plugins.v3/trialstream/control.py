@@ -1,11 +1,13 @@
 """Resolve a trial receipt through MoviePilot's server-side creation binding, never a client path."""
 
+import base64
 import re
 import secrets
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -35,6 +37,13 @@ class Target(BaseModel):
         if isinstance(value, str):
             return int(time.mktime(time.strptime(value, "%Y-%m-%d %H:%M:%S")))
         return value
+
+
+class HandoffRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    target: Target
+    source_id: str = Field(min_length=1, max_length=128)
+    session_id: str = Field(min_length=1, max_length=128)
 
 
 class OpenRequest(BaseModel):
@@ -128,6 +137,58 @@ def resolve(actor, target, history_by_id, owned_tasks):
     return Binding(actor, target, infohash, recorded)
 
 
+def transferred_file(binding, meta, records):
+    """Only a unique, successful local transfer of this exact download. Never open its path here."""
+    target = binding.target
+    submitted = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(binding.recorded))
+    paths = set()
+    for row in records:
+        if not (
+            row.status is True
+            and row.origin != "external"
+            and row.downloader == target.downloader
+            and row.download_hash == binding.infohash
+            and row.type == "电视剧"
+            and row.media_source == target.media_source
+            and row.media_id == target.media_id
+            and row.seasons == f"S{target.season:02}"
+            and row.episodes == f"E{target.episode:02}"
+            and (row.episode_group or None) == (target.episode_group or None)
+            and isinstance(row.date, str)
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", row.date)
+            and row.date >= submitted
+        ):
+            continue
+        item = row.dest_fileitem
+        if not (
+            row.dest_storage == "local"
+            and isinstance(item, Mapping)
+            and item.get("storage") == "local"
+            and item.get("type") == "file"
+            and type(item.get("size")) is int
+            and item["size"] == meta.size
+            and isinstance(row.dest, str)
+            and row.dest == item.get("path")
+        ):
+            continue
+        path = PurePosixPath(row.dest)
+        if (
+            path.is_absolute()
+            and ".." not in path.parts
+            and not row.dest.startswith("//")
+            and not any(ord(c) < 32 for c in row.dest)
+            and "\\" not in row.dest
+            and str(path) == row.dest
+            and path.name == item.get("name")
+            and path.suffix.lower() == PurePosixPath(meta.name).suffix.lower()
+        ):
+            paths.add(path)
+    if len(paths) != 1:
+        return None
+    path = paths.pop()
+    return {"storage": "local", "type": "file", "path": str(path), "name": path.name, "size": meta.size}
+
+
 @dataclass
 class Entry:
     session: Session
@@ -138,12 +199,13 @@ class Entry:
 class Control:
     """One explicitly configured downloader. Only the SDK adapter may create the qB client."""
 
-    def __init__(self, enabled, name, connection, resolve_binding, client):
+    def __init__(self, enabled, name, connection, resolve_binding, client, transfers=None):
         self.tickets = Tickets(enabled)
         self.name = name
         self.connection = connection
         self.resolve_binding = resolve_binding
         self.client = client
+        self.transfers = transfers
         self.entries: dict[Binding, Entry] = {}
         self.lock = threading.Lock()
 
@@ -244,7 +306,36 @@ class Control:
             if request.session_id is not None and session.session_id != request.session_id:
                 raise denied(403)
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
-            return {**receipt, "video_stream_index": entry.video}
+            return {**receipt, "video_stream_index": entry.video, "handoff": self.transfers is not None}
+
+    def handoff(self, actor, request):
+        # A removed torrent cannot be refreshed. Only an already issued session may use
+        # its original v1 digests, under the same MP user, creation binding and mounts.
+        binding = self._resolve(actor, request.target)
+        with self.lock:
+            entry = self.entries.get(binding)
+            if not entry or self.transfers is None:
+                raise denied(409)
+            session = entry.session
+            if session.source_id != request.source_id or session.session_id != request.session_id:
+                raise denied(403)
+        if not self.tickets.active(session) or not session.authorized():
+            raise denied(403)
+        meta = session.source.meta
+        file = transferred_file(binding, meta, self.transfers(binding.infohash))
+        if file is None:
+            return {"state": "waiting"}
+        hashes = base64.b64encode(b"".join(meta.digests)).decode("ascii")
+        if not self.tickets.active(session) or not session.authorized():
+            raise denied(403)
+        return {
+            "state": "ready",
+            "source_id": session.source_id,
+            "session_id": session.session_id,
+            "file": file,
+            "piece_size": meta.piece_size,
+            "piece_hashes": hashes,
+        }
 
 
 def control_routes(control, current):
@@ -285,8 +376,19 @@ def control_routes(control, current):
         except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
             raise denied(503) from None
 
+    def handoff(body: HandoffRequest, actor: Actor = actor_dependency):
+        try:
+            return JSONResponse(control.handoff(actor, body), headers=PRIVATE)
+        except HTTPException:
+            raise
+        except Unavailable:
+            raise denied(409) from None
+        except Exception:  # noqa: BLE001 - never relay a path or backend error
+            raise denied(503) from None
+
     return [
         {"path": "/capabilities", "endpoint": capabilities, "methods": ["GET"], "auth": "bear"},
         {"path": "/status", "endpoint": status, "methods": ["POST"], "auth": "bear"},
         {"path": "/open", "endpoint": open_stream, "methods": ["POST"], "auth": "bear"},
+        {"path": "/handoff", "endpoint": handoff, "methods": ["POST"], "auth": "bear"},
     ]

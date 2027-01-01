@@ -78,7 +78,7 @@ class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.4"
+    plugin_version = "0.1.5"
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
@@ -126,7 +126,14 @@ class Plugin:
             )
 
         # Anonymous ticket checks and playback locks must never trigger a Web API probe.
-        self._control = Control(lambda: self._enabled, name, connection, binding, client)
+        self._control = Control(
+            lambda: self._enabled,
+            name,
+            connection,
+            binding,
+            client,
+            lambda infohash: self.chain.transfer_history_repository.list_by_hash(infohash),
+        )
         self.get_state()
 
     def _probe(self, name, *, refresh=False):

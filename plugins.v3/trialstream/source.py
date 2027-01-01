@@ -152,7 +152,8 @@ class TorrentSource:
         row = rows[0]
         _require(row.get("infohash_v1") == infohash and not row.get("infohash_v2"))
         _require(row.get("state") != "moving", "moving")
-        _require(row.get("state") not in ("missingFiles", "error", "unknown"), "unavailable")
+        _require(row.get("state") != "missingFiles", "missing")
+        _require(row.get("state") not in ("error", "unknown"), "unavailable")
         return row
 
     def _refresh(self, force=False):

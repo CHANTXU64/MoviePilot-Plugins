@@ -136,9 +136,11 @@ def failure(exc, size):
                 "X-Trial-State": state,
             },
         )
+    if state in ("gone", "missing"):
+        return Response(status_code=410, headers={**PRIVATE, "X-Trial-State": "gone"})
     if state == "unsatisfiable":
         return Response(status_code=416, headers={**RANGES, "Content-Range": f"bytes */{size}"})
-    status = {"gone": 410, "unsupported": 409, "bad_range": 400, "corrupt": 502}.get(state, 503)
+    status = {"unsupported": 409, "bad_range": 400, "corrupt": 502}.get(state, 503)
     return Response(status_code=status, headers=PRIVATE)
 
 
