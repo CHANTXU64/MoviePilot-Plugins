@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .index import Gap, lookup
-from .source import TorrentSource, Unavailable, parse_range
+from .source import MovingTorrent, TorrentSource, Unavailable, parse_range
 
 PRIVATE = {"Cache-Control": "private, no-store, no-transform"}
 RANGES = {**PRIVATE, "Accept-Ranges": "bytes"}
@@ -166,13 +166,16 @@ def failure(exc, size):
                 **PRIVATE,
                 "Retry-After": "1",
                 "X-Trial-State": state,
+                **({"X-Trial-Move": "qb"} if isinstance(exc, MovingTorrent) else {}),
             },
         )
     if state in ("gone", "missing"):
         return Response(status_code=410, headers={**PRIVATE, "X-Trial-State": "gone"})
     if state == "unsatisfiable":
         return Response(status_code=416, headers={**RANGES, "Content-Range": f"bytes */{size}"})
-    status = {"unsupported": 409, "bad_range": 400, "corrupt": 502}.get(state, 503)
+    if state == "corrupt":
+        return Response(status_code=502, headers={**PRIVATE, "X-Trial-State": "corrupt"})
+    status = {"unsupported": 409, "bad_range": 400}.get(state, 503)
     return Response(status_code=status, headers=PRIVATE)
 
 
@@ -193,6 +196,9 @@ def data_routes(tickets: Tickets):
                 raise Unavailable("bad_range")
             start, stop = parse_range(ranges[0], size)
             data = source.read(start, stop)
+            hints = {}
+            if stop == start + 1:
+                hints["X-Trial-Contiguous-Bytes"] = str(source.contiguous_bytes(start))
             if not tickets.active(session):
                 return Response(status_code=403, headers=PRIVATE)
             return Response(
@@ -201,6 +207,7 @@ def data_routes(tickets: Tickets):
                 media_type="application/octet-stream",
                 headers={
                     **RANGES,
+                    **hints,
                     "Content-Range": f"bytes {start}-{start + len(data) - 1}/{size}",
                 },
             )

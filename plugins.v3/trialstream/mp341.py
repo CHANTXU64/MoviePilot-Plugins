@@ -78,7 +78,7 @@ class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.6"
+    plugin_version = "0.1.7"
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"

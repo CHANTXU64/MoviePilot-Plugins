@@ -25,6 +25,13 @@ class Unavailable(Exception):
         super().__init__(state)
 
 
+class MovingTorrent(Unavailable):
+    """qB itself reports a move for the same, still selected file."""
+
+    def __init__(self):
+        super().__init__("moving")
+
+
 def _require(ok, state="unsupported"):
     if not ok:
         raise Unavailable(state)
@@ -141,6 +148,7 @@ class TorrentSource:
         self._gone = False
         self._identity = None
         row = self._row(infohash)
+        _require(row.get("state") != "moving", "moving")
         self.meta = Metadata.load(client, infohash, row)
 
     def _row(self, infohash):
@@ -150,7 +158,6 @@ class TorrentSource:
             raise Unavailable("gone")
         row = rows[0]
         _require(row.get("infohash_v1") == infohash and not row.get("infohash_v2"))
-        _require(row.get("state") != "moving", "moving")
         _require(row.get("state") != "missingFiles", "missing")
         _require(row.get("state") not in ("error", "unknown"), "unavailable")
         return row
@@ -178,6 +185,9 @@ class TorrentSource:
             self._gone = True
             self._clear()
             raise Unavailable("gone")
+        if row.get("state") == "moving":
+            self._clear()
+            raise MovingTorrent()
         raw = row.get("content_path")
         _require(isinstance(raw, str) and raw and "\0" not in raw)
         actual = PurePosixPath(raw)
@@ -239,6 +249,21 @@ class TorrentSource:
             states = self._refresh(force).states
             first = next((i for i, s in enumerate(states) if s != 2), len(states))
             return min(self.meta.size, first * self.meta.piece_size)
+
+    def contiguous_bytes(self, offset: int) -> int:
+        """Advisory only. Never use this count to authorize bytes or skip verification."""
+        with self._lock:
+            snap = self._snapshot
+            if not snap or self._gone:
+                return 0
+            m = self.meta
+            index = offset // m.piece_size
+            # qB piece states are 0, 1 or 2. Only 2 means complete.
+            stop = min(
+                i for i in (snap.states.find(b"\x00", index), snap.states.find(b"\x01", index), len(snap.states))
+                if i >= 0
+            )
+            return max(0, min(m.size, stop * m.piece_size) - offset)
 
     def gap(self, offset: int, *, force=False) -> tuple[int, int] | None:
         """Bounds of the next contiguous run following this missing piece."""

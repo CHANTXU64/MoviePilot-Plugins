@@ -114,6 +114,50 @@ class PlaybackTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(fd)
 
+    def test_only_existing_players_can_renew_during_a_verified_qb_move(self):
+        self.row["state"] = "moving"
+        body = {**self.request, "request_id": "during"}
+        self.assertEqual(self.client.post("/open", json=body).status_code, 409)
+        wait = self.read(self.first)
+        self.assertEqual(wait.status_code, 503)
+        self.assertEqual(wait.headers["x-trial-state"], "moving")
+        self.assertEqual(wait.headers.get("x-trial-move"), "qb")
+        with patch("trialstream.stream.time", time=lambda: self.first["expires_at"] - 10):
+            renewed = self.issue("during", session_id=self.first["session_id"])
+            self.assertEqual(renewed, self.issue("during", session_id=self.first["session_id"]))
+            self.assertGreater(renewed["expires_at"], self.first["expires_at"])
+        with patch("trialstream.stream.time", time=lambda: self.first["expires_at"] + 10):
+            self.row["state"] = "uploading"
+            self.assertEqual(self.read(renewed).content, b"efgh")
+        self.row.update(state="moving", added_on=2000)
+        body.update(session_id=renewed["session_id"], request_id="next")
+        self.assertEqual(self.client.post("/open", json=body).status_code, 409)
+        self.assertEqual(self.read(renewed).status_code, 410)
+
+    def test_missing_path_never_claims_qb_is_moving(self):
+        self.path.rename(self.path.parent / "in-transit")
+        reply = self.read(self.first)
+        self.assertEqual(reply.headers["x-trial-state"], "moving")
+        self.assertNotIn("x-trial-move", reply.headers)
+
+    def test_probe_reports_contiguous_prefix_without_crossing_holes(self):
+        headers = {"X-Trial-Ticket": self.first["ticket"], "Range": "bytes=3-3"}
+        for state, length in [(0, 1), (1, 1), (2, 5)]:
+            self.states[1] = state
+            self.source.prefix(force=True)
+            probe = self.client.get("/stream", headers=headers)
+            self.assertEqual(probe.content, b"d")
+            self.assertEqual(probe.headers.get("x-trial-contiguous-bytes"), str(length))
+        self.assertNotIn("x-trial-contiguous-bytes", self.read(self.first).headers)
+        self.path.write_bytes(b"bad!efgh")
+        self.states[0] = 0
+        self.source.prefix(force=True)
+        self.states[0] = 2
+        self.source.prefix(force=True)
+        corrupt = self.client.get("/stream", headers=headers)
+        self.assertEqual(corrupt.status_code, 502)
+        self.assertEqual(corrupt.headers.get("x-trial-state"), "corrupt")
+
     def test_path_can_recover_after_five_seconds_but_recreated_task_cannot(self):
         self.assertEqual(self.read(self.first).content, b"efgh")
         moved = self.path.rename(self.path.parent / "in-transit")

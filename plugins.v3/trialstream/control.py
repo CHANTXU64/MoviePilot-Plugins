@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .index import startup
-from .source import TorrentSource, Unavailable
+from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
 
@@ -300,7 +300,13 @@ class Control:
             if entry.video is None:
                 raise denied(409)
             session = entry.session
-            session.source.prefix(force=True)
+            try:
+                session.source.prefix(force=True)
+            except MovingTorrent:
+                # Only an unexpired player bound to this task can renew during a move.
+                # Tickets.issue rechecks the owner, session and downloader bindings.
+                if request.session_id is None:
+                    raise
             if request.session_id is None and startup(session.source) != entry.video:
                 raise denied(409)
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
