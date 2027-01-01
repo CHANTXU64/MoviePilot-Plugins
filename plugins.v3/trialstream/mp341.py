@@ -1,42 +1,34 @@
 """Narrow adapter for MoviePilot standard v3.4.1. No direct SQL, user-supplied paths or qB mutations."""
 
-from pathlib import Path, PurePosixPath
-
 import qbittorrentapi
 from app.adapters.web.security.access import verify_token
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import get_current_active_superuser
+from app.application.directory import DirectoryHelper
 from app.application.downloader import DownloaderHelper
 from app.runtime.version import get_app_version
 from app.sdk.queries import get_download_history
 from fastapi import Depends, Request
 
 from .control import Actor, Control, control_routes, resolve
-from .source import Mount
+from .settings import mode_for, resolve_mounts, settings_form
 from .stream import data_routes, denied
 
 
-def parse_mounts(text):
-    result = []
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        pair = line.split("=>")
-        if len(pair) != 2:
-            return ()
-        remote, local = PurePosixPath(pair[0].strip()), Path(pair[1].strip())
-        if (
-            not remote.is_absolute()
-            or not local.is_absolute()
-            or len(remote.parts) < 2
-            or len(local.parts) < 2
-            or ".." in remote.parts
-            or ".." in local.parts
-            or any(remote.is_relative_to(m.remote) or m.remote.is_relative_to(remote) for m in result)
-        ):
-            return ()
-        result.append(Mount(remote, local))
-    return tuple(result)
+def _downloaders():
+    # get_configs() excludes disabled services. No qB connection or login is needed for the form.
+    try:
+        configs = DownloaderHelper().get_configs()
+    except (RuntimeError, ValueError):
+        return {}
+    return {name: item for name, item in configs.items() if item.type == "qbittorrent"}
+
+
+def _local_dirs():
+    try:
+        return DirectoryHelper().get_download_dirs()
+    except (RuntimeError, ValueError):
+        return []
 
 
 def client(instance):
@@ -64,7 +56,7 @@ class Plugin:
     plugin_name = "TV 边下边播"
     plugin_desc = "仅允许管理员本人试看新建的单文件 qB 任务。"
     plugin_icon = ""
-    plugin_version = "0.1.0"
+    plugin_version = "0.1.1"
     plugin_author = "MoviePilot-TV"
     author_url = ""
     plugin_config_prefix = "trialstream_"
@@ -73,29 +65,40 @@ class Plugin:
     _control = None
     _enabled = False
     _users = None
+    _mode = "auto"
+    _name = ""
 
     def init_plugin(self, config=None):
         self.stop_service()
-        config = config or {}
-        name = (config.get("downloader") or "").strip()
-        mounts = parse_mounts(config.get("mounts") or "")
+        config = dict(config or {})
+        name = config.get("downloader")
+        if not isinstance(name, str):
+            name = ""
+        if "mapping_mode" not in config:
+            # 0.1.0 trimmed the text input before matching an instance.
+            name = config["downloader"] = name.strip()
+        self._name, self._mode = name, mode_for(config)
+
+        def mounts(conf):
+            return resolve_mounts(config, conf, _local_dirs)
+
         self._enabled = bool(
             config.get("enabled") is True
-            and mounts
             and name
             and get_app_version() == "v3.4.1"
             and not self.is_clone
+            and mounts(_downloaders().get(name))
         )
 
-        def instance():
+        def connection():
             services = [
                 item
                 for item in DownloaderHelper().iterate_module_instances()
                 if item.name == name and item.config
             ]
             if len(services) == 1 and services[0].type == "qbittorrent":
-                return services[0].instance
-            return None
+                return services[0].instance, mounts(services[0].config)
+            return None, ()
 
         def binding(actor, target):
             if not self._users or Actor.from_user(self._users.get_by_id(actor.user_id)) != actor:
@@ -104,7 +107,7 @@ class Plugin:
                 actor, target, get_download_history, self.chain.download_history_repository.get_owned_tasks
             )
 
-        self._control = Control(self.get_state, name, mounts, binding, instance, client)
+        self._control = Control(self.get_state, name, connection, binding, client)
 
     def get_state(self):
         return self._enabled
@@ -132,19 +135,17 @@ class Plugin:
         return control_routes(self._control, self._current) + data_routes(self._control.tickets)
 
     def get_form(self):
-        fields = [
-            {"component": "VSwitch", "props": {"model": "enabled", "label": "启用 TV 边下边播"}},
-            {"component": "VTextField", "props": {"model": "downloader", "label": "qB 下载器名称"}},
-            {
-                "component": "VTextarea",
-                "props": {
-                    "model": "mounts",
-                    "label": "目录映射，每行 qB 目录 => MP 只读目录",
-                    "placeholder": "/downloads => /mnt/downloads",
-                },
-            },
-        ]
-        return [{"component": "VForm", "content": fields}], {"enabled": False, "downloader": "", "mounts": ""}
+        downloaders = _downloaders()
+        # Only get the directory catalog once, and only for downloaders without explicit mappings.
+        directories = None
+
+        def local_dirs():
+            nonlocal directories
+            if directories is None:
+                directories = _local_dirs()
+            return directories
+
+        return settings_form(downloaders, local_dirs, self._mode, self._name)
 
     def get_page(self):
         return None

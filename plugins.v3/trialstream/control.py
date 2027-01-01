@@ -138,12 +138,11 @@ class Entry:
 class Control:
     """One explicitly configured downloader. Only the SDK adapter may create the qB client."""
 
-    def __init__(self, enabled, name, mounts, resolve_binding, instance, client):
+    def __init__(self, enabled, name, connection, resolve_binding, client):
         self.tickets = Tickets(enabled)
         self.name = name
-        self.mounts = mounts
+        self.connection = connection
         self.resolve_binding = resolve_binding
-        self.instance = instance
         self.client = client
         self.entries: dict[Binding, Entry] = {}
         self.lock = threading.Lock()
@@ -163,16 +162,21 @@ class Control:
         return self.resolve_binding(actor, target)
 
     def _create(self, binding):
-        instance = self.instance()
-        if instance is None:
+        instance, mounts = self.connection()
+        if instance is None or not mounts:
             raise Unavailable("unsupported")
-        source = TorrentSource(self.client(instance), binding.infohash, self.mounts)
+        source = TorrentSource(self.client(instance), binding.infohash, mounts)
         if not binding.target.created_at - 10 <= source.meta.added <= binding.recorded + 10:
             raise Unavailable("unsupported")
 
         def authorized():
             try:
-                return self.instance() is instance and self._resolve(binding.actor, binding.target) == binding
+                current, current_mounts = self.connection()
+                return (
+                    current is instance
+                    and current_mounts == mounts
+                    and self._resolve(binding.actor, binding.target) == binding
+                )
             except (Unavailable, HTTPException):
                 return False
 
