@@ -122,6 +122,8 @@ class Snapshot:
     states: bytes
     paths: tuple[PurePosixPath, ...]
     updated: float
+    sequential: bool | None
+    first_last: bool | None
 
 
 class TorrentSource:
@@ -200,8 +202,28 @@ class TorrentSource:
             or any(before == 2 and after != 2 for before, after in zip(snap.states, values))
         ):
             self._clear()
-        self._snapshot = Snapshot(bytes(values), paths, time.monotonic())
+        seq = row.get("seq_dl")
+        ends = row.get("f_l_piece_prio")
+        self._snapshot = Snapshot(
+            bytes(values),
+            paths,
+            time.monotonic(),
+            seq if type(seq) is bool else None,
+            ends if type(ends) is bool else None,
+        )
         return self._snapshot
+
+    def recent_scheduling(self):
+        # Read an immutable snapshot only. The diagnostics page must never start a torrent lookup.
+        snap = self._snapshot
+        if (
+            self._gone
+            or not snap
+            or time.monotonic() - snap.updated > 60
+            or snap.states.count(2) == len(snap.states)
+        ):
+            return None
+        return snap.sequential, snap.first_last
 
     def _clear(self):
         self._cached_bytes = 0

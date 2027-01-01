@@ -154,6 +154,16 @@ class Control:
         for entry in entries.values():
             entry.session.source.retire()
 
+    def recent_scheduling(self):
+        # Diagnostics should neither wait on media probes nor delay playback.
+        if not self.lock.acquire(blocking=False):
+            return []
+        try:
+            sources = [entry.session.source for entry in self.entries.values()]
+        finally:
+            self.lock.release()
+        return [pair for source in sources if (pair := source.recent_scheduling()) is not None]
+
     def _resolve(self, actor, target):
         if self.tickets.closed or not self.tickets.enabled():
             raise denied(403)

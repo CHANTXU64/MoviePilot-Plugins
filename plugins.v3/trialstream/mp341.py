@@ -1,5 +1,9 @@
 """Narrow adapter for MoviePilot standard v3.4.1. No direct SQL, user-supplied paths or qB mutations."""
 
+import threading
+import time
+from collections.abc import Mapping
+
 import qbittorrentapi
 from app.adapters.web.security.access import verify_token
 from app.api.context import get_host_runtime
@@ -11,6 +15,7 @@ from app.sdk.queries import get_download_history
 from fastapi import Depends, Request
 
 from .control import Actor, Control, control_routes, resolve
+from .diagnostics import check_page, requirements
 from .settings import mode_for, resolve_mounts, settings_form
 from .stream import data_routes, denied
 
@@ -29,6 +34,15 @@ def _local_dirs():
         return DirectoryHelper().get_download_dirs()
     except (RuntimeError, ValueError):
         return []
+
+
+def _service(name):
+    services = [
+        item for item in DownloaderHelper().iterate_module_instances() if item.name == name and item.config
+    ]
+    if len(services) == 1 and services[0].type == "qbittorrent":
+        return services[0]
+    return None
 
 
 def client(instance):
@@ -56,7 +70,7 @@ class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.2"
+    plugin_version = "0.1.3"
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
@@ -64,7 +78,9 @@ class Plugin:
     auth_level = 2
     _control = None
     _enabled = False
+    _requested = False
     _users = None
+    _saved_config = None
     _mode = "auto"
     _name = ""
 
@@ -78,26 +94,21 @@ class Plugin:
             # 0.1.0 trimmed the text input before matching an instance.
             name = config["downloader"] = name.strip()
         self._name, self._mode = name, mode_for(config)
+        self._saved_config = config
+        self._probe_lock = threading.Lock()
+        self._probe_cache = None
 
         def mounts(conf):
             return resolve_mounts(config, conf, _local_dirs)
 
-        self._enabled = bool(
-            config.get("enabled") is True
-            and name
-            and get_app_version() == "v3.4.1"
-            and not self.is_clone
-            and mounts(_downloaders().get(name))
+        self._requested = bool(
+            config.get("enabled") is True and name and get_app_version() == "v3.4.1" and not self.is_clone
         )
 
         def connection():
-            services = [
-                item
-                for item in DownloaderHelper().iterate_module_instances()
-                if item.name == name and item.config
-            ]
-            if len(services) == 1 and services[0].type == "qbittorrent":
-                return services[0].instance, mounts(services[0].config)
+            service = _service(name)
+            if service and not requirements(service.config):
+                return service.instance, mounts(service.config)
             return None, ()
 
         def binding(actor, target):
@@ -107,10 +118,57 @@ class Plugin:
                 actor, target, get_download_history, self.chain.download_history_repository.get_owned_tasks
             )
 
-        self._control = Control(self.get_state, name, connection, binding, client)
+        # Anonymous ticket checks and playback locks must never trigger a Web API probe.
+        self._control = Control(lambda: self._enabled, name, connection, binding, client)
+        self.get_state()
+
+    def _probe(self, name, *, refresh=False):
+        # Retain only diagnostic values, never raw Web API preferences or credentials.
+        try:
+            service = _service(name)
+            if not service:
+                return {}
+            with self._probe_lock:
+                cached = self._probe_cache
+                if not refresh and cached and cached[0] is service.instance and time.monotonic() < cached[1]:
+                    return cached[2]
+                try:
+                    raw = client(service.instance).app_preferences()
+                except Exception:  # noqa: BLE001 - qB errors can contain credentials
+                    raw = None
+                prefs = {}
+                if isinstance(raw, Mapping) and raw:
+                    prefs = {
+                        key: raw.get(key)
+                        for key in ("incomplete_files_ext", "temp_path_enabled", "temp_path", "save_path")
+                    }
+                self._probe_cache = (service.instance, time.monotonic() + (30 if prefs else 5), prefs)
+                return prefs
+        except Exception:  # noqa: BLE001 - MP can be rebuilding its module catalog
+            return {}
+
+    def _check(self, conf, prefs):
+        self._enabled = bool(
+            self._requested
+            and conf
+            and not requirements(conf, prefs)
+            and resolve_mounts(self._saved_config, conf, _local_dirs)
+        )
+        return self._enabled
 
     def get_state(self):
-        return self._enabled
+        if not self._requested:
+            return False
+        conf = _downloaders().get(self._name)
+        prefs = self._probe(self._name) if conf and not requirements(conf) else {}
+        return self._check(conf, prefs)
+
+    def _preview(self, downloaders):
+        name = self._name or (next(iter(downloaders)) if len(downloaders) == 1 else "")
+        conf = downloaders.get(name)
+        prefs = self._probe(name, refresh=True) if conf else {}
+        self._check(conf, prefs)
+        return name, prefs
 
     def _current(self, request: Request, user=_ADMIN, token=_LOGIN):
         # verify_token also accepts static API credentials. Require a real bearer
@@ -126,6 +184,7 @@ class Plugin:
         ):
             raise denied(403)
         actor = Actor.from_user(user)
+        self.get_state()
         self._users = get_host_runtime(request).authentication.standalone_user()
         return actor
 
@@ -145,13 +204,22 @@ class Plugin:
                 directories = _local_dirs()
             return directories
 
-        return settings_form(downloaders, local_dirs, self._mode, self._name)
+        name, prefs = self._preview(downloaders)
+        return settings_form(downloaders, local_dirs, self._mode, self._name, {name: prefs})
 
     def get_page(self):
-        return None
+        downloaders = _downloaders()
+        name, prefs = self._preview(downloaders)
+        # Match the form's sole-downloader preview, without enabling the plugin or saving anything.
+        config = dict(self._saved_config or {}, downloader=name)
+        mounts = resolve_mounts(config, downloaders.get(name), _local_dirs)
+        recent = self._control.recent_scheduling() if self._control and self._requested else []
+        return check_page(name, downloaders, self._enabled, mounts, prefs, recent)
 
     def stop_service(self):
+        self._requested = False
         self._enabled = False
+        self._probe_cache = None
         if self._control is not None:
             self._control.close()
         self._users = None

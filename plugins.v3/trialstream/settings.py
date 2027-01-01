@@ -3,6 +3,7 @@
 import json
 from pathlib import Path, PurePosixPath
 
+from .diagnostics import form_check, requirements
 from .source import Mount
 
 
@@ -116,12 +117,27 @@ def resolve_mounts(config, conf, local_dirs):
     return tuple(m for m in mounts if not any(root.remote in m.remote.parents for root in mounts))
 
 
-def settings_form(downloaders, local_dirs, mode, previous):
+def settings_form(downloaders, local_dirs, mode, previous, probes=None):
     names = list(downloaders)
     default = names[0] if len(names) == 1 else ""
     model = {"enabled": False, "downloader": default, "mapping_mode": mode, "mounts": ""}
+    probes = probes or {}
+    catalog = {name: mp_mounts(conf, local_dirs) for name, conf in downloaders.items()}
+    # MP overlays the stored enabled value on the model. When prerequisites fail,
+    # show an unchecked, disabled switch even for a formerly enabled installation.
+    choices = []
+    for name, conf in downloaders.items():
+        if requirements(conf, probes.get(name)):
+            continue
+        key = selection_key(name)
+        modes = ["(mapping_mode === 'manual' && typeof mounts === 'string' && mounts.includes('=>'))"]
+        if catalog[name]:
+            modes.extend(["mapping_mode === 'auto'", f"(mapping_mode === 'select' && {key}?.length > 0)"])
+        choices.append(f"(downloader === {json.dumps(name)} && ({' || '.join(modes)}))")
+    allowed = "(" + " || ".join(choices or ["false"]) + ")"
     fields = [
-        {"component": "VSwitch", "props": {"model": "enabled", "label": "启用边下边播"}},
+        {"component": "VSwitch", "props": {"model": "enabled", "label": "启用边下边播", "show": allowed}},
+        {"component": "VSwitch", "props": {"disabled": True, "label": "启用边下边播", "show": "!" + allowed}},
         {
             "component": "VSelect",
             "props": {
@@ -148,6 +164,8 @@ def settings_form(downloaders, local_dirs, mode, previous):
         if names:
             warning["show"] = "downloader === " + json.dumps(previous)
         fields.append({"component": "VAlert", "props": warning, "text": message})
+    for name, conf in downloaders.items():
+        fields.append(form_check(conf, "downloader === " + json.dumps(name), probes.get(name)))
     fields.append(
         {
             "component": "VSelect",
@@ -163,7 +181,7 @@ def settings_form(downloaders, local_dirs, mode, previous):
         }
     )
     for name, conf in downloaders.items():
-        mounts = mp_mounts(conf, local_dirs)
+        mounts = catalog[name]
         key = selection_key(name)
         model[key] = []
         # FormRender evaluates show expressions. Quote names as JSON literals,
