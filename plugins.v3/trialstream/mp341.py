@@ -78,7 +78,7 @@ class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
     plugin_icon = ""
-    plugin_version = "0.1.7"
+    plugin_version = "0.1.8"
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
     plugin_config_prefix = "trialstream_"
@@ -161,21 +161,29 @@ class Plugin:
         except Exception:  # noqa: BLE001 - MP can be rebuilding its module catalog
             return {}
 
-    def _check(self, conf, prefs):
-        self._enabled = bool(
+    def _check(self, conf, prefs) -> bool | None:
+        configured = (
             self._requested
             and conf
-            and not requirements(conf, prefs)
+            and not requirements(conf)
             and resolve_mounts(self._saved_config, conf, _local_dirs)
         )
+        if configured and not prefs:
+            # A failed diagnostic is not revocation. Keep the last verified gate only
+            # for issued tickets, which still recheck ownership, instance and mounts.
+            return None
+        self._enabled = bool(configured)
         return self._enabled
 
-    def get_state(self):
+    def _state(self) -> bool | None:
         if not self._requested:
             return False
         conf = _downloaders().get(self._name)
         prefs = self._probe(self._name) if conf and not requirements(conf) else {}
         return self._check(conf, prefs)
+
+    def get_state(self):
+        return self._state() is True
 
     def _current(self, request: Request, user=_ADMIN, token=_LOGIN):
         # verify_token also accepts static API credentials. Require a real bearer
@@ -191,7 +199,8 @@ class Plugin:
         ):
             raise denied(403)
         actor = Actor.from_user(user)
-        self.get_state()
+        if self._state() is None:
+            raise denied(503)
         self._users = get_host_runtime(request).authentication.standalone_user()
         return actor
 
@@ -224,8 +233,9 @@ class Plugin:
         # Only an enabled, server-configured qB can be checked. Never connect to a submitted host.
         prefs = self._probe(name, refresh=body.refresh) if conf else {}
         recent = []
+        active = False
         if name == self._name:
-            self._check(conf, prefs)
+            active = self._check(conf, prefs) is True
             if self._control and self._requested:
                 recent = self._control.recent_scheduling()
 
@@ -240,7 +250,7 @@ class Plugin:
         mounts = resolve_mounts(model, conf, local_dirs)
         data = {
             "model": model,
-            "active": self._enabled and name == self._name,
+            "active": active,
             **panel_options(downloaders, model, local_dirs),
             **panel_checks(name, downloaders, mounts, prefs, recent),
         }

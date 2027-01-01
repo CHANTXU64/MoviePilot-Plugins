@@ -52,7 +52,7 @@ MP 必须能读取正在下载和已经完成的文件。建议将所需目录�
 
 - 仅支持本地管理员本人通过单集订阅新建的 qB 单文件 BT v1 任务。文件须为单视频轨 MP4 或 MKV，分片不超过 32 MiB。已有任务、季包和普通账号继续等待入库。
 - 插件只读 qB，不修改下载优先级。取流前会核对账号、任务归属和分片内容。插件依赖标准版 MP v3.4.1 的内部查询接口。
-- 使用单个 MP 进程。反向代理需保留 Range、Content-Range、X-Trial-Ticket、X-Trial-State 和 Retry-After，关闭取流缓存、压缩和重定向，避免记录票据。
+- 使用单个 MP 进程。反向代理需保留 Range、Content-Range、X-Trial-Ticket、X-Trial-State、X-Trial-Move、X-Trial-Contiguous-Bytes 和 Retry-After，关闭取流缓存、压缩和重定向，避免记录票据。
 - 插件重启、撤权或删除下载历史可能使尚未交接的试看结束。
 
 ## 下载完成后整理移走，能继续播吗？
@@ -71,6 +71,10 @@ MP 必须能读取正在下载和已经完成的文件。建议将所需目录�
 2. `/open` 回执中的 `handoff: true` 表示支持整理续播。遇到 `X-Trial-State: moving` 或 `410` 且 `X-Trial-State: gone` 时，可使用原 MP 登录凭据向 `/api/v1/plugin/TrialStream/handoff` 发送 POST，正文包含原 `target`、`source_id` 和 `session_id`。收到 `waiting` 可短暂等待后重试。
 3. `ready` 表示已找到整理记录。核对会话、片源和文件长度后，将 `file` 作为 POST 正文发给同一 MP 的 `/api/v1/storage/download`。不要将播放短票发送到文件接口。
 4. 整理记录可能比文件先出现。首次读取若返回 404 或 500，可在原等待时限内重试。收到 401、403 或校验失败应停止交接。按 `piece_size` 对齐请求范围，用 `piece_hashes`（各分片 20 字节的 SHA-1 摘要依次拼接后做 Base64 编码）逐片校验。等断点处的数据校验通过，再切换到新文件，从未读位置继续。
+
+### 0.1.8 的连接检查
+
+读取 qBittorrent 设置暂时失败时，插件面板会提示当前不可用，续期和交接请求返回 503，可稍后重试。有效票据仍会逐次检查账号、任务归属和目录映射。首次启用仍需通过连接检查，停用插件或撤权后不能继续取流。
 
 ### 0.1.7 的搬移和断供提示
 
