@@ -6,7 +6,7 @@ import secrets
 import threading
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
@@ -20,7 +20,7 @@ from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
 
-VERSION = "0.1.10"
+VERSION = "0.1.11"
 
 
 class Target(BaseModel):
@@ -270,12 +270,12 @@ class Control:
         # Pin the entry before leaving the dictionary lock. Metadata, qB and
         # demuxer I/O must never block another torrent's renewal or handoff.
         now = time.monotonic()
-        retired = []
-        with self.lock:
+        # Release the dictionary lock before retiring any source, even on a busy admission.
+        with ExitStack() as retired, self.lock:
             if create:
                 for key, old in list(self.entries.items()):
                     if not old.users and now - old.touched > 90 and not self.tickets.has_players(old.session):
-                        retired.append(self.entries.pop(key))
+                        retired.callback(self.entries.pop(key).session.source.retire)
             entry = self.entries.get(binding)
             if entry is None:
                 if not create:
@@ -290,16 +290,17 @@ class Control:
             try:
                 entry = self._create(binding)
                 with self.lock:
-                    if self.tickets.closed:
-                        raise denied(403)
-                    entry.users = 1
-                    self.entries[binding] = entry
+                    closed = self.tickets.closed
+                    if not closed:
+                        entry.users = 1
+                        self.entries[binding] = entry
+                if closed:
+                    entry.session.source.retire()
+                    raise denied(403)
             finally:
                 with self.lock:
                     self.creating.discard(binding)
         try:
-            for old in retired:
-                old.session.source.retire()
             if not entry.lock.acquire(blocking=not create):
                 raise Unavailable("pending")
             try:

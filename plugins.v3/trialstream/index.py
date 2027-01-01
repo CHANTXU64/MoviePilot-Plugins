@@ -195,10 +195,11 @@ def _independent(packet, video):
 
 
 def _entry(container, video, query, begin, end, origin, reader):
-    # Matroska loads Cues lazily on first seek. A seek into the gap must never demux it.
+    # Prime lazy Matroska Cues at the origin. Seeking past a sparse index may scan a missing cluster.
     tick = video.time_base
     target = (origin + Fraction(query.playable_until_ms, 1000)) / tick
-    container.seek(int(target), stream=video, backward=False)
+    if "matroska" in container.format.name:
+        container.seek(int(origin / tick), stream=video, backward=True)
     entries = video.index_entries
     left, right = 0, len(entries)
     while left < right:

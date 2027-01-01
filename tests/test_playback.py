@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -132,6 +132,49 @@ class PlaybackTests(unittest.TestCase):
         with patch("trialstream.source.time.sleep", side_effect=lag):
             self.assertEqual(self.read(self.first).content, b"efgh")
         self.assertEqual(delays, [0.1, 0.2])
+
+    def test_eviction_retires_sources_even_if_creation_fails_or_is_pending(self):
+        binding = next(iter(self.control.entries))
+        other = Binding(binding.actor, binding.target.model_copy(update={"history_id": 2}), binding.infohash, 1000)
+        stale = Binding(binding.actor, binding.target.model_copy(update={"history_id": 3}), binding.infohash, 1000)
+        for pending in (True, False):
+            with self.subTest(pending=pending):
+                old = Mock()
+                old.retire.side_effect = lambda: self.assertFalse(self.control.lock.locked())
+                self.control.entries[stale] = Entry(Session("stale", old, lambda: True), time.monotonic() - 91)
+                if pending:
+                    self.control.creating.add(other)
+                with patch.object(self.control, "_create", side_effect=Unavailable("moving")) as create:
+                    with self.assertRaises(Unavailable) as error:
+                        with self.control._entry(other, create=True):
+                            self.fail("unexpected entry")
+                self.assertEqual(error.exception.state, "pending" if pending else "moving")
+                self.assertEqual(create.call_count, int(not pending))
+                self.assertEqual(other in self.control.creating, pending)
+                self.control.creating.discard(other)
+                old.retire.assert_called_once_with()
+                self.assertNotIn(stale, self.control.entries)
+                self.assertNotIn(other, self.control.entries)
+                self.assertEqual(self.read(self.first).status_code, 206)
+
+    def test_close_during_creation_retires_unpublished_source_outside_lock(self):
+        binding = next(iter(self.control.entries))
+        other = Binding(binding.actor, binding.target.model_copy(update={"history_id": 2}), binding.infohash, 1000)
+        fresh = Mock()
+        fresh.retire.side_effect = lambda: self.assertFalse(self.control.lock.locked())
+
+        def create(_):
+            self.control.close()
+            return Entry(Session("new", fresh, lambda: True), time.monotonic())
+
+        with patch.object(self.control, "_create", side_effect=create):
+            with self.assertRaises(HTTPException) as error:
+                with self.control._entry(other, create=True):
+                    self.fail("closed control published a source")
+        self.assertEqual(error.exception.status_code, 403)
+        fresh.retire.assert_called_once_with()
+        self.assertFalse(self.control.creating)
+        self.assertFalse(self.control.entries)
 
     def test_slow_creation_does_not_delay_another_sources_renewal(self):
         original = next(iter(self.control.entries))

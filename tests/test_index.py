@@ -4,10 +4,33 @@ from fractions import Fraction
 from types import SimpleNamespace as Object
 from unittest.mock import patch
 
-from trialstream.index import Gap, NoIndex, VerifiedIO, _landing
+from trialstream.index import Gap, NoIndex, VerifiedIO, _entry, _landing
 
 
 class IndexTests(unittest.TestCase):
+    def test_sparse_cues_are_loaded_from_origin_before_selecting_a_verified_keyframe(self):
+        video = Object(time_base=Fraction(1, 1000))
+
+        def seek(timestamp, *, stream, backward):
+            # Seeking forward beyond the last Cue would scan an unavailable cluster.
+            self.assertIs(stream, video)
+            self.assertTrue(backward)
+            self.assertEqual(timestamp, 2000)
+            stream.index_entries = [
+                Object(timestamp=2000, pos=50, is_keyframe=True),
+                Object(timestamp=5000, pos=95, is_keyframe=True),
+                Object(timestamp=6000, pos=110, is_keyframe=True),
+            ]
+
+        def entry(at):
+            return _entry(Object(seek=seek, format=Object(name="matroska,webm")), video,
+                          Gap(90, at, 0, None, 4000),
+                          100, 3000, Fraction(2), Object(check=lambda: None))
+
+        self.assertEqual(entry(3000), (6000, 110))
+        with self.assertRaises(NoIndex):
+            entry(4100)
+
     def test_interleaved_audio_never_crosses_the_gap(self):
         tick = Fraction(1, 1000)
         video = Object(index=0, time_base=tick)
