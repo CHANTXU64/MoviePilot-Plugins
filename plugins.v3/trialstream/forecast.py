@@ -35,23 +35,32 @@ class DownloadHistory:
     def __init__(self):
         self.samples = deque(maxlen=128)
         self.last_prefix_change = 0
+        self.last_frontier_change = 0
 
-    def assess(self, snap, meta, duration):
+    def assess(self, snap, meta, duration, *, can_skip=None):
         states = snap.states
         piece, size, now = meta.piece_size, meta.size, snap.updated
         offset = getattr(meta, "piece_offset", 0)
         done = completed_bytes(states, meta)
         gap = _MISSING.search(states)
         prefix = gap.start() if gap else len(states)
+        # Only the first isolated hole can be discounted. Keep the actual
+        # prefix and completed-byte samples unchanged for every consumer.
+        bridge = bool(prefix and gap and gap.end() < len(states)
+                      and (gap.end() - prefix) * piece <= (8 << 20))
+        next_gap = _MISSING.search(states, gap.end()) if bridge else None
+        frontier = (next_gap.start() if next_gap else len(states)) if bridge else prefix
         samples = self.samples
         if samples:
-            t, completed, head = samples[-1]
-            if now < t or now - t > 20 or completed > done or head > prefix:
+            t, completed, head, old_frontier = samples[-1]
+            if now < t or now - t > 20 or completed > done or head > prefix or old_frontier > frontier:
                 samples.clear()
         if not samples or prefix != samples[-1][2]:
             self.last_prefix_change = now
+        if not samples or frontier != samples[-1][3]:
+            self.last_frontier_change = now
         if not samples or now - samples[-1][0] >= 1:
-            samples.append((now, done, prefix))
+            samples.append((now, done, prefix, frontier))
         while samples and now - samples[0][0] > 180:
             samples.popleft()
 
@@ -59,6 +68,15 @@ class DownloadHistory:
             return Forecast(True, None, 0)
         if not duration or not math.isfinite(duration) or not 0 < duration <= 86400:
             return Forecast(False, "duration")
+
+        def verified():
+            return can_skip(prefix * piece - offset, gap.end() * piece - offset,
+                            min(size, frontier * piece - offset))
+
+        # With only one bounded gap left the verified landing needs no
+        # throughput prediction. Missing bytes are never marked complete.
+        if bridge and can_skip and not next_gap and snap.sequential is True and verified():
+            return Forecast(True, None, 0)
         if not snap.downloading or snap.sequential is not True or snap.speed == 0:
             return Forecast(False, "stalled")
         if snap.availability is not None and 0 <= snap.availability < 1:
@@ -100,9 +118,13 @@ class DownloadHistory:
             return Forecast(False, "sampling")
         spread = min(recent, long_rate) / max(recent, long_rate)
         rate = min(rates) * (0.60 + 0.20 * spread)
-        # Growth beyond a stationary first hole is not evidence of sequential
-        # delivery, even during the grace period for a large piece.
-        if prefix == samples[0][2] or now - self.last_prefix_change > max(15, 3 * piece / rate):
+        # After a verified skip it is the contiguous run immediately beyond
+        # that gap that must grow. Scattered downloads still cannot qualify.
+        grace = max(15, 3 * piece / rate)
+        blocked = prefix == samples[0][2] or now - self.last_prefix_change > grace
+        may_skip = (bridge and can_skip and next_gap and frontier > samples[0][3]
+                    and now - self.last_frontier_change <= grace)
+        if blocked and not may_skip:
             return Forecast(False, "blocked")
         reserve = max(4, 2 * longest, 2 * piece / rate)
         # At each missing piece, all absent bytes through its end must arrive before
@@ -110,7 +132,7 @@ class DownloadHistory:
         # ratio is at an endpoint. A short final piece has its own deadline.
         # Use earlier deadlines for variable bitrate and the slow end of a torrent.
         missing = 0
-        required = 0
+        required = after_skip = 0
         for number, run in enumerate(_MISSING.finditer(states)):
             # This path runs under the per-torrent lock. A highly fragmented
             # torrent does not support a credible sequential delivery forecast.
@@ -125,6 +147,14 @@ class DownloadHistory:
                 arrival = reserve + (missing + end - start) / rate
                 fraction = (index * piece - offset) / size
                 required = max(required, arrival / (0.90 * fraction))
+                if number and may_skip:
+                    # Even after jumping, qB may spend time filling the first
+                    # hole. Charge those bytes and the full 10 s skip budget.
+                    after_skip = max(after_skip, (arrival + 10) / (0.90 * fraction))
             missing += min(size, run.end() * piece - offset) - start
         seconds = math.ceil(required)
-        return Forecast(seconds <= duration, None if seconds <= duration else "buffering", seconds)
+        if not blocked and seconds <= duration:
+            return Forecast(True, None, seconds)
+        if may_skip and math.ceil(after_skip) <= duration and verified():
+            return Forecast(True, None, math.ceil(after_skip))
+        return Forecast(False, "blocked") if blocked else Forecast(False, "buffering", seconds)

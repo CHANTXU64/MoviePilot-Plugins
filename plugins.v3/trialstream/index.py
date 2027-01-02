@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from bisect import bisect_left
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -28,6 +29,7 @@ class VerifiedIO:
         self.operations = 2048
         self.deadline = time.monotonic() + 1.5
         self.failed = False
+        self.voids = {}
 
     def check(self):
         self.operations -= 1
@@ -62,6 +64,11 @@ class VerifiedIO:
         except Exception:
             self.failed = True
             raise
+        for start, replacement in self.voids.items():
+            left = max(start, self.offset)
+            right = min(start + len(replacement), self.offset + len(data))
+            if left < right:
+                data = data[:left - self.offset] + replacement[left - start:right - start] + data[right - self.offset:]
         self.offset += len(data)
         self.remaining -= len(data)
         return data
@@ -99,9 +106,72 @@ class VerifiedIO:
             start += length
         raise NoIndex
 
-    def container(self):
+    def _element(self, offset, limit):
+        """Read one bounded EBML header. The all-ones size denotes an unknown end."""
+        self.seek(offset, os.SEEK_SET)
+        header = self.read(min(12, limit - offset))
+        if not header or not header[0]:
+            raise NoIndex
+        width = 9 - header[0].bit_length()
+        if width > 4 or len(header) <= width or not header[width]:
+            raise NoIndex
+        length = 9 - header[width].bit_length()
+        if width + length > len(header):
+            raise NoIndex
+        key = int.from_bytes(header[:width], "big")
+        mask = (1 << (7 * length)) - 1
+        size = int.from_bytes(header[width:width + length], "big") & mask
+        body = offset + width + length
+        end = None if size == mask else body + size
+        if end is not None and end > limit:
+            raise NoIndex
+        return key, body, end
+
+    def _matroska(self, startup):
+        # Only the probe sees same-length EBML Void elements. The player and
+        # all hashing use the untouched file. Cues remain available for seeks.
+        limit = self.source.meta.size
+        offset = 0
+        in_segment = False
+        skip = {}
+        seen = set()
+        for _ in range(128):
+            key, body, end = self._element(offset, limit)
+            if not in_segment:
+                if key == 0x18538067:  # Segment may have an unknown length.
+                    limit = end or limit
+                    in_segment = True
+                    offset = body
+                    continue
+            elif key == 0x1F43B675:  # First Cluster
+                if startup and self.source.prefix() < body:
+                    raise Unavailable("pending")
+                if {0x1549A966, 0x1654AE6B} <= seen:  # Info and Tracks are inline.
+                    self.voids = skip
+                self.seek(0, os.SEEK_SET)
+                return
+            if end is None or end >= limit:
+                raise NoIndex
+            if in_segment:
+                seen.add(key)
+                if key == 0x1941A469 or (startup and key == 0x114D9B74):  # Attachments, SeekHead
+                    # Replace the ID and size only. libavformat seeks past the
+                    # payload without consuming the font files or trailing tags.
+                    for width in range(1, 9):
+                        size = end - offset - 1 - width
+                        if 0 <= size < (1 << (7 * width)) - 1:
+                            skip[offset] = b"\xec" + ((1 << (7 * width)) | size).to_bytes(width, "big")
+                            break
+                    else:
+                        raise NoIndex
+            offset = end
+        raise NoIndex
+
+    def container(self, *, startup=False):
         mkv = self.source.meta.name.lower().endswith(".mkv")
-        if not mkv:
+        if mkv:
+            self._matroska(startup)
+        else:
             self._moov()
         return av.open(
             self,
@@ -124,7 +194,7 @@ def inspect_startup(source: TorrentSource) -> tuple[int, float | None] | None:
         return None
     reader = VerifiedIO(source)
     try:
-        with reader.container() as container:
+        with reader.container(startup=True) as container:
             if len(container.streams.video) != 1:
                 return None
             video = container.streams.video[0]
@@ -218,14 +288,16 @@ def _entry(container, video, query, begin, end, origin, reader):
     raise NoIndex
 
 
-def _landing(container, reader, query, begin, end):
+def _landing(container, reader, query, begin, end, *, all_audio=False):
     if container.start_time is None or len(container.streams.video) != 1:
         return None
     video = container.streams.video[0]
     if video.index != query.video_stream_index or not video.time_base:
         return None
     tracks = [video]
-    if container.streams.audio or query.audio_stream_index is not None:
+    if all_audio:
+        tracks.extend(container.streams.audio)
+    elif container.streams.audio or query.audio_stream_index is not None:
         audio = next((s for s in container.streams.audio if s.index == query.audio_stream_index), None)
         if audio is None:
             return None
@@ -263,6 +335,58 @@ def _landing(container, reader, query, begin, end):
     return None
 
 
+def can_skip_startup_gap(source, video_index, start, begin, end):
+    """Preflight one real gap. The player will recheck it at its actual clock and audio track."""
+    try:
+        if not (0 < start < begin < end <= source.meta.size and begin - start <= 8 * MIB):
+            return False
+        reader = VerifiedIO(source)
+        with reader.container() as container:
+            if container.start_time is None or abs(container.start_time) >= av.time_base * 0.3:
+                return False
+            if len(container.streams.video) != 1:
+                return False
+            video = container.streams.video[0]
+            if video.index != video_index or not video.time_base:
+                return False
+            origin = Fraction(container.start_time, av.time_base)
+            # A cue before the hole is a conservative lower bound only if its
+            # picture is readable. Never infer a skip duration from file size.
+            if "matroska" in container.format.name:
+                container.seek(int(origin / video.time_base), stream=video, backward=True)
+            entries = video.index_entries
+            high = bisect_left(entries, start, key=lambda item: item.pos)
+            anchor = 0
+            for i in range(high - 1, max(-1, high - 1025), -1):
+                reader.check()
+                cue = entries[i]
+                # Leave room for demux read-ahead. A Matroska Cue may point
+                # at the header of the very packet whose payload is missing.
+                if not cue.is_keyframe or cue.pos < 0 or cue.pos + max(65536, cue.size) > start:
+                    continue
+                estimate = int((cue.timestamp * video.time_base - origin) * 1000)
+                if estimate <= 0:
+                    break
+                container.seek(cue.timestamp, stream=video, backward=True)
+                packet = next(container.demux(video))
+                if (packet.pos is None or not cue.pos <= packet.pos < start or packet.pos + packet.size > start
+                        or packet.pts is None or not packet.time_base or not _independent(packet, video)):
+                    return False
+                anchor = max(0, min(estimate, int((packet.pts * packet.time_base - origin) * 1000)))
+                break
+            query = Gap(start, anchor, video_index, None, 10_000)
+            resume = _landing(container, reader, query, begin, end, all_audio=True)
+            reader.check()
+        if resume is None:
+            return False
+        # If qB changed the gap while we demuxed, let the next poll reassess
+        # it. Growth at the far end of the landing interval is harmless.
+        current = source.gap(start, force=True)
+        return bool(current and current[0] == begin and current[1] >= end and source.prefix() == start)
+    except (NoIndex, av.FFmpegError, StopIteration, ValueError, OverflowError, Unavailable):
+        return False
+
+
 def lookup(source: TorrentSource, query: Gap) -> dict:
     waiting = {"state": "waiting", "retry_after_s": 1}
     try:
@@ -272,7 +396,11 @@ def lookup(source: TorrentSource, query: Gap) -> dict:
             return {"state": "filled"}
         reader = VerifiedIO(source)
         with reader.container() as container:
-            resume = _landing(container, reader, query, *bounds)
+            opening = query.playable_until_ms == 0
+            if opening and (bounds[0] - query.offset_bytes > 8 * MIB or source.prefix() != query.offset_bytes):
+                return waiting
+            resume = _landing(container, reader, query, *bounds,
+                              all_audio=opening and query.audio_stream_index is None)
             reader.check()
         if resume is None:
             return waiting

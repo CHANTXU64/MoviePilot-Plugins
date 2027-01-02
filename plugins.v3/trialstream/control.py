@@ -15,11 +15,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .forecast import DownloadHistory, completed_bytes
-from .index import inspect_startup, startup
+from .index import can_skip_startup_gap, inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.15"
+VERSION = "0.1.16"
 
 
 class Target(BaseModel):
@@ -379,7 +379,17 @@ class Control:
             with self.lock:
                 entry.users -= 1
 
-    def status(self, actor, target):
+    @staticmethod
+    def _assess(entry, snap, startup_skip):
+        source = entry.session.source
+
+        def verified(start, begin, end):
+            return can_skip_startup_gap(source, entry.video, start, begin, end)
+
+        return entry.history.assess(snap, source.meta, entry.duration,
+                                    can_skip=verified if startup_skip and entry.video is not None else None)
+
+    def status(self, actor, target, *, startup_skip=False):
         binding = self._resolve(actor, target)
         with self._entry(binding, create=True) as entry:
             session = entry.session
@@ -414,7 +424,7 @@ class Control:
                 else:
                     if probe is not None:
                         entry.video, entry.duration = probe
-            forecast = entry.history.assess(snap, source.meta, entry.duration)
+            forecast = self._assess(entry, snap, startup_skip)
             ready = pending is None and entry.video is not None and forecast.ready
             return {
                 "state": "startable" if ready else "waiting",
@@ -432,7 +442,7 @@ class Control:
                 ),
             }
 
-    def open(self, actor, request):
+    def open(self, actor, request, *, startup_skip=False):
         binding = self._resolve(actor, request.target)
         with self._entry(binding) as entry:
             if entry.session.source_id != request.source_id:
@@ -450,7 +460,7 @@ class Control:
             if request.session_id is None:
                 # Revalidate a stale card when starting, never revoke a running player
                 # just because a new playback would need to wait.
-                forecast = entry.history.assess(snap, session.source.meta, entry.duration)
+                forecast = self._assess(entry, snap, startup_skip)
                 if not forecast.ready or (
                     request.duration_limit_s is not None
                     and (forecast.minimum_duration_s is None or forecast.minimum_duration_s > request.duration_limit_s)
@@ -524,9 +534,9 @@ def control_routes(control, current, unavailable_reason=None):
             headers=PRIVATE,
         )
 
-    def status(target: Target, actor: Actor = actor_dependency):
+    def status(target: Target, actor: Actor = actor_dependency, startup_skip: bool = False):
         try:
-            result = control.status(actor, target)
+            result = control.status(actor, target, startup_skip=startup_skip)
         except HTTPException:
             raise
         except Unavailable as error:
@@ -547,9 +557,9 @@ def control_routes(control, current, unavailable_reason=None):
             result = {"state": "waiting", "reason": "unavailable", "retryable": True, "retry_after_s": 5}
         return JSONResponse(result, headers=PRIVATE)
 
-    def open_stream(body: OpenRequest, actor: Actor = actor_dependency):
+    def open_stream(body: OpenRequest, actor: Actor = actor_dependency, startup_skip: bool = False):
         try:
-            return JSONResponse(control.open(actor, body), headers=PRIVATE)
+            return JSONResponse(control.open(actor, body, startup_skip=startup_skip), headers=PRIVATE)
         except HTTPException:
             raise
         except Unavailable:

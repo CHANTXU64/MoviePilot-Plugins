@@ -95,6 +95,50 @@ class ForecastTests(unittest.TestCase):
             result = history.assess(replace(snap, states=bytes(states)), FILE, 2400)
             self.assertFalse(result.ready, t)
 
+    def test_checked_startup_gap_does_not_relax_other_download_deadlines(self):
+        def run(*, speed=3, duration=2400, valid=True, width=1, second=None, offset=0):
+            history = DownloadHistory()
+            probes = []
+            meta = SimpleNamespace(size=2400 * MB - offset, piece_size=MB, piece_offset=offset)
+
+            def check(start, begin, end):
+                probes.append((start, begin, end))
+                return valid
+
+            for t in range(0, 25, 3):
+                snap = snapshot(t, 100 + t * speed, speed)
+                states = bytearray(snap.states)
+                states[2:2 + width] = bytes(width)
+                if second is not None:
+                    states[second] = 1
+                result = history.assess(replace(snap, states=bytes(states)), meta, duration, can_skip=check)
+                if t < 12:
+                    self.assertFalse(result.ready)
+            return result, probes
+
+        ready, probes = run(offset=400_000)
+        self.assertTrue(ready.ready)
+        self.assertEqual(probes[-1], (1_600_000, 2_600_000, 171_600_000))
+        self.assertGreater(ready.minimum_duration_s, 0)
+        self.assertFalse(run(valid=False)[0].ready)
+        for options in (dict(speed=1), dict(duration=400), dict(width=9), dict(second=8)):
+            with self.subTest(options=options):
+                result, checks = run(**options)
+                self.assertFalse(result.ready)
+                self.assertFalse(checks, "unsafe layouts and slow download rates need no demux probe")
+
+    def test_only_one_small_verified_gap_can_bypass_sampling(self):
+        for start, width in ((0, 1), (1, 4), (300, 10), (2399, 1)):
+            with self.subTest(start=start, width=width):
+                data = bytearray([2] * 2400)
+                data[start:start+width] = bytes(width)
+                snap = replace(snapshot(0, 2400, speed=0), states=bytes(data))
+                history = DownloadHistory()
+                self.assertFalse(history.assess(snap, FILE, 2400).ready)
+                result = history.assess(snap, FILE, 2400, can_skip=lambda *_: True)
+                self.assertEqual(result.ready, start == 1)
+                self.assertEqual(history.samples[0][1], (2400 - width) * MB)
+
     def test_short_final_piece_does_not_mask_deadline_of_last_full_piece(self):
         history = DownloadHistory()
         meta = SimpleNamespace(size=120*MB + 1, piece_size=MB)
