@@ -66,7 +66,8 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.12")
+        self.assertEqual(ready["plugin_version"], "0.1.13")
+        self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
         self.conf.config["sequentail"] = False

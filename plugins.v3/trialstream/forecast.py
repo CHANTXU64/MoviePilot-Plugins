@@ -17,6 +17,18 @@ class Forecast:
     minimum_duration_s: int | None = None
 
 
+def completed_bytes(states, meta):
+    """Only complete pieces, clipped at the two file boundaries."""
+    piece, size = meta.piece_size, meta.size
+    offset = getattr(meta, "piece_offset", 0)
+    done = states.count(2) * piece
+    if states[0] == 2:
+        done -= offset
+    if states[-1] == 2:
+        done -= len(states) * piece - offset - size
+    return done
+
+
 class DownloadHistory:
     """One torrent incarnation, monotonic time. Includes stalls, never extrapolates a lone burst."""
 
@@ -28,11 +40,7 @@ class DownloadHistory:
         states = snap.states
         piece, size, now = meta.piece_size, meta.size, snap.updated
         offset = getattr(meta, "piece_offset", 0)
-        done = states.count(2) * piece
-        if states[0] == 2:
-            done -= offset
-        if states[-1] == 2:
-            done -= len(states) * piece - offset - size
+        done = completed_bytes(states, meta)
         gap = _MISSING.search(states)
         prefix = gap.start() if gap else len(states)
         samples = self.samples

@@ -21,8 +21,9 @@ MAX_CACHE = 32 << 20
 class Unavailable(Exception):
     """An expected download state or a closed access boundary, with no paths in errors."""
 
-    def __init__(self, state: str):
+    def __init__(self, state: str, reason: str | None = None):
         self.state = state
+        self.reason = reason or state
         super().__init__(state)
 
 
@@ -33,13 +34,13 @@ class MovingTorrent(Unavailable):
         super().__init__("moving")
 
 
-def _require(ok, state="unsupported"):
+def _require(ok, state="unsupported", reason=None):
     if not ok:
-        raise Unavailable(state)
+        raise Unavailable(state, reason)
 
 
-def _positive(value):
-    _require(type(value) is int and value > 0)
+def _positive(value, reason="file_size"):
+    _require(type(value) is int and value > 0, reason=reason)
     return value
 
 
@@ -116,53 +117,56 @@ class Metadata:
         return self.boundary(index + 1) - self.boundary(index) != length
 
     @staticmethod
-    def exclusive(files, selected):
-        return all(index == selected or item["priority"] == 0 for index, item in enumerate(files))
+    def selection_matches(files, selected, previous):
+        return all(index == selected or index in previous or item["priority"] == 0
+                   for index, item in enumerate(files))
 
     @staticmethod
     def layout(files, selected, length):
-        _require(0 <= selected < len(files))
+        _require(0 <= selected < len(files), reason="file_index")
         result = []
         offset = 0
         for index, item in enumerate(files):
-            _require(type(item.get("index")) is int and item["index"] == index)
+            _require(type(item.get("index")) is int and item["index"] == index, reason="file_order")
             priority = item.get("priority")
-            _require(type(priority) is int and priority >= 0 and (index != selected or priority > 0))
+            _require(type(priority) is int and priority >= 0 and (index != selected or priority > 0), reason="file_priority")
             name = item.get("name")
-            _require(isinstance(name, str) and "\\" not in name and not any(ord(c) < 32 for c in name))
-            _require(all(part not in ("", ".", "..") for part in name.split("/")))
+            _require(isinstance(name, str) and "\\" not in name and not any(ord(c) < 32 for c in name), reason="file_path")
+            _require(all(part not in ("", ".", "..") for part in name.split("/")), reason="file_path")
             size = _positive(item.get("size"))
-            _require(item.get("piece_range") == [offset // length, (offset + size - 1) // length])
+            _require(item.get("piece_range") == [offset // length, (offset + size - 1) // length], reason="piece_layout")
             result.append((name, size))
             offset += size
-        _require(len({name for name, _ in result}) == len(result))
+        _require(len({name for name, _ in result}) == len(result), reason="duplicate_path")
         return tuple(result)
 
     @classmethod
-    def load(cls, client, infohash: str, row: dict, selected=0, season_packs=False) -> Metadata:
+    def load(cls, client, infohash: str, row: dict, selected=0, season_packs=False, previous=frozenset()) -> Metadata:
         files = client.torrents_files(torrent_hash=infohash)
-        _require(len(files) == 1 or season_packs)
+        _require(len(files) == 1 or season_packs, reason="pack_client")
         props = client.torrents_properties(torrent_hash=infohash)
-        _require(props.get("infohash_v1") == infohash and not props.get("infohash_v2"))
-        length = _positive(props.get("piece_size"))
-        _require(length <= MAX_PIECE and length & (length - 1) == 0)
+        _require(props.get("infohash_v1") == infohash and not props.get("infohash_v2"), reason="torrent_format")
+        length = _positive(props.get("piece_size"), "piece_size")
+        _require(length <= MAX_PIECE and length & (length - 1) == 0, reason="piece_size")
         layout = cls.layout(files, selected, length)
-        _require(cls.exclusive(files, selected))
+        _require(not previous or (season_packs and selected not in previous and max(previous) < len(files)),
+                 reason="append_layout")
+        _require(cls.selection_matches(files, selected, previous), reason="live_selection")
         name, size = layout[selected]
-        _require(PurePosixPath(name).suffix.lower() in (".mkv", ".mp4"))
+        _require(PurePosixPath(name).suffix.lower() in (".mkv", ".mp4"), reason="container")
         total = sum(n for _, n in layout)
-        _require(props.get("total_size") == total and row.get("total_size") == total)
+        _require(props.get("total_size") == total and row.get("total_size") == total, reason="torrent_size")
         count = (total + length - 1) // length
-        _require(count == props.get("pieces_num") and count <= 1_000_000)
+        _require(count == props.get("pieces_num") and count <= 1_000_000, reason="piece_count")
         start = sum(n for _, n in layout[:selected])
         first, skip = divmod(start, length)
         stop = (start + size + length - 1) // length
         hashes = client.torrents_piece_hashes(torrent_hash=infohash)
-        _require(len(hashes) == count)
+        _require(len(hashes) == count, reason="hash_count")
         relevant = hashes[first:stop]
-        _require(all(isinstance(d, str) and re.fullmatch("[a-fA-F0-9]{40}", d) for d in relevant))
+        _require(all(isinstance(d, str) and re.fullmatch("[a-fA-F0-9]{40}", d) for d in relevant), reason="piece_hashes")
         return cls(
-            infohash, _positive(row.get("added_on")), name, size, length,
+            infohash, _positive(row.get("added_on"), "task_time"), name, size, length,
             tuple(bytes.fromhex(d) for d in relevant), selected, layout, first, skip, total,
         )
 
@@ -179,13 +183,14 @@ class Snapshot:
     active: int | None = None
     eta: int | None = None
     availability: float | None = None
-    single_selection: bool = True
+    selection_matches: bool = True
 
 
 class TorrentSource:
     """Per authorized task, including the downloader instance. Caller owns the dedicated client."""
 
-    def __init__(self, client, infohash: str, mounts: tuple[Mount, ...], *, selected=0, season_packs=False):
+    def __init__(self, client, infohash: str, mounts: tuple[Mount, ...], *, selected=0, season_packs=False,
+                 previous=frozenset()):
         _require(isinstance(infohash, str) and re.fullmatch("[a-f0-9]{40}", infohash))
         _require(mounts)
         self._client = client
@@ -198,7 +203,8 @@ class TorrentSource:
         self._identity = None
         row = self._row(infohash)
         _require(row.get("state") != "moving", "moving")
-        self.meta = Metadata.load(client, infohash, row, selected, season_packs)
+        self._previous = previous
+        self.meta = Metadata.load(client, infohash, row, selected, season_packs, previous)
         self._edges = tuple(i for i in {0, len(self.meta.digests) - 1} if self.meta.shared(i))
         self._edge_hashes = {}
         self._edge_retry = {}
@@ -208,9 +214,9 @@ class TorrentSource:
         rows = self._client.torrents_info(torrent_hashes=[infohash])
         if len(rows) != 1 or rows[0].get("hash") != infohash:
             self._gone = True
-            raise Unavailable("gone")
+            raise Unavailable("gone", "task_missing")
         row = rows[0]
-        _require(row.get("infohash_v1") == infohash and not row.get("infohash_v2"))
+        _require(row.get("infohash_v1") == infohash and not row.get("infohash_v2"), reason="torrent_format")
         _require(row.get("state") != "missingFiles", "missing")
         _require(row.get("state") not in ("error", "unknown"), "unavailable")
         return row
@@ -225,24 +231,26 @@ class TorrentSource:
         row = self._row(m.infohash)
         if row.get("added_on") != m.added or row.get("total_size") != m.total_size:
             self._gone = True
-            raise Unavailable("gone")
+            raise Unavailable("gone", "task_replaced")
         files = self._client.torrents_files(torrent_hash=m.infohash)
         try:
             layout = m.layout(files, m.file_index, m.piece_size)
-        except Unavailable:
-            layout = None
+        except Unavailable as error:
+            self._gone = True
+            self._clear()
+            raise Unavailable("gone", error.reason) from None
         if layout != m.files:
             self._gone = True
             self._clear()
-            raise Unavailable("gone")
+            raise Unavailable("gone", "layout_changed")
         if row.get("state") == "moving":
             self._clear()
             raise MovingTorrent()
         raw = row.get("content_path")
-        _require(isinstance(raw, str) and raw and "\0" not in raw)
+        _require(isinstance(raw, str) and raw and "\0" not in raw, reason="content_path")
         actual = PurePosixPath(raw)
-        _require(actual.is_absolute() and ".." not in actual.parts)
-        _require(str(actual) == raw and not raw.startswith("//"))
+        _require(actual.is_absolute() and ".." not in actual.parts, reason="content_path")
+        _require(str(actual) == raw and not raw.startswith("//"), reason="content_path")
         roots = []
         for key in ("download_path", "save_path"):
             value = row.get(key)
@@ -263,7 +271,7 @@ class TorrentSource:
             if (actual == expected if multi else actual in paths):
                 break
         else:
-            raise Unavailable("unsupported")
+            raise Unavailable("unsupported", "content_root")
         self._roots = (root, *(r for r in roots if r != root))
         values = self._client.torrents_piece_states(torrent_hash=m.infohash)
         _require(
@@ -290,9 +298,12 @@ class TorrentSource:
             seq if type(seq) is bool else None,
             ends if type(ends) is bool else None,
             row.get("state") in ("downloading", "forcedDL"),
-            counter("dlspeed"), counter("time_active"), counter("eta"),
+            # qB's clock and ETA include earlier episodes. Only use the
+            # current episode's observed piece growth for an appended file.
+            counter("dlspeed"), None if self._previous else counter("time_active"),
+            None if self._previous else counter("eta"),
             availability if type(availability) in (int, float) else None,
-            single_selection=m.exclusive(files, m.file_index),
+            selection_matches=m.selection_matches(files, m.file_index, self._previous),
         )
         return self._snapshot
 
@@ -322,7 +333,7 @@ class TorrentSource:
             snap = self._refresh(force)
             # An existing lease is bound to one file. Appending more files changes
             # the forecast for a new start, not the identity of the playing file.
-            _require(renewing or snap.single_selection)
+            _require(renewing or snap.selection_matches, reason="live_selection")
             self._cache_edges(snap)
             return snap
 
@@ -386,7 +397,7 @@ class TorrentSource:
     def _open(self, snap):
         paths = snap.paths
         mounts = [m for m in self._mounts if paths[0].is_relative_to(m.remote)]
-        _require(len(mounts) == 1)
+        _require(len(mounts) == 1, reason="mount_path")
         found = []
         try:
             for path in paths:
@@ -409,12 +420,40 @@ class TorrentSource:
                 self._identity = identity
             return found.pop()
         except OSError:
-            raise Unavailable("unavailable") from None
+            raise Unavailable("unavailable", "file_access") from None
         finally:
             for fd in found:
                 os.close(fd)
 
-    def _part_matches(self, fd, index, data):
+    def _neighbor(self, number, size, *, tail):
+        """Only the bytes required for a shared piece, never a new stream source."""
+        if not size:
+            return b""
+        if number not in self._previous or not self._roots:
+            return None
+        name, length = self.meta.files[number]
+        if length < size:
+            return None
+        path = self._roots[0] / name
+        mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
+        if len(mounts) != 1:
+            return None
+        for candidate in (path, path.with_name(path.name + ".!qB")):
+            try:
+                fd = mounts[0].open(candidate)
+                try:
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_size <= length:
+                        data = os.pread(fd, size, length - size if tail else 0)
+                        if len(data) == size:
+                            return data
+                finally:
+                    os.close(fd)
+            except (OSError, Unavailable):
+                continue
+        return None
+
+    def _part_matches(self, fd, number, left, right, prefix, suffix, matches):
         """libtorrent v1 puts bytes of skipped files in .<infohash>.parts.
 
         Its big-endian slot table can lag active writes. A fresh single-selection
@@ -422,7 +461,6 @@ class TorrentSource:
         only the original whole-piece digest can authenticate the file slice.
         """
         m = self.meta
-        number = m.first_piece + index
         header = (8 + 4 * m.piece_count + 1023) // 1024 * 1024
         slots = [0, 1]
         if os.pread(fd, 8, 0) == struct.pack(">II", m.piece_count, m.piece_size):
@@ -431,24 +469,40 @@ class TorrentSource:
                 slot = int.from_bytes(entry, "big")
                 if slot < m.piece_count:
                     slots.insert(0, slot)
-        left = m.piece_offset if index == 0 else 0
         length = min(m.piece_size, m.total_size - number * m.piece_size)
-        right = length - left - len(data)
         for slot in dict.fromkeys(slots):
             base = header + slot * m.piece_size
-            prefix = os.pread(fd, left, base) if left else b""
-            suffix = os.pread(fd, right, base + length - right) if right else b""
-            if len(prefix) != left or len(suffix) != right:
-                continue
-            digest = hashlib.sha1(prefix)
-            digest.update(data)
-            digest.update(suffix)
-            if digest.digest() == m.digests[index]:
+            before = os.pread(fd, left, base) if left else b""
+            after = os.pread(fd, right, base + length - right) if right else b""
+            if matches(before, after):
+                return True
+            if prefix is not None and suffix is None and matches(prefix, after):
+                return True
+            if suffix is not None and prefix is None and matches(before, suffix):
                 return True
         return False
 
     def _verify_edge(self, index, data):
         m = self.meta
+        number = m.first_piece + index
+        left = m.piece_offset if index == 0 else 0
+        right = min(m.piece_size, m.total_size - number * m.piece_size) - left - len(data)
+
+        def matches(before, after):
+            if before is None or after is None or len(before) != left or len(after) != right:
+                return False
+            digest = hashlib.sha1(before)
+            digest.update(data)
+            digest.update(after)
+            return digest.digest() == m.digests[index]
+
+        # When qB selects the next episode it can move the shared bytes
+        # out of .parts into the adjacent file. Both paths require the v1 digest.
+        prefix = self._neighbor(m.file_index - 1, left, tail=True)
+        suffix = self._neighbor(m.file_index + 1, right, tail=False)
+        if matches(prefix, suffix):
+            self._edge_hashes[index] = hashlib.sha1(data).digest()
+            return
         for root in self._roots:
             path = root / f".{m.infohash}.parts"
             mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
@@ -457,7 +511,9 @@ class TorrentSource:
             try:
                 fd = mounts[0].open(path)
                 try:
-                    if stat.S_ISREG(os.fstat(fd).st_mode) and self._part_matches(fd, index, data):
+                    if stat.S_ISREG(os.fstat(fd).st_mode) and self._part_matches(
+                        fd, number, left, right, prefix, suffix, matches,
+                    ):
                         self._edge_hashes[index] = hashlib.sha1(data).digest()
                         return
                 finally:
@@ -559,7 +615,7 @@ class TorrentSource:
                 # A demux probe must respect the prefetch backoff. Only actual
                 # stream reads retry a mismatch and can retire a corrupt source.
                 if probe and index in self._edge_retry and index not in self._edge_hashes:
-                    raise Unavailable("pending")
+                    raise Unavailable("pending", "shared_piece")
                 data = self._piece(fd, index)
                 left = start - m.boundary(index)
                 count = min(stop - start, len(data) - left)

@@ -14,12 +14,12 @@ from fastapi import Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from .forecast import DownloadHistory
+from .forecast import DownloadHistory, completed_bytes
 from .index import inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.12"
+VERSION = "0.1.13"
 
 
 class Target(BaseModel):
@@ -64,6 +64,7 @@ class OpenRequest(BaseModel):
 class Actor:
     user_id: int
     owner: str
+    name: str | None = None
 
     @classmethod
     def from_user(cls, user):
@@ -76,7 +77,7 @@ class Actor:
             and not user.authorization_id
         ):
             raise denied(403)
-        return cls(user.id, user.notification_identity)
+        return cls(user.id, user.notification_identity, getattr(user, "name", None))
 
 
 @dataclass(frozen=True)
@@ -86,19 +87,45 @@ class Binding:
     infohash: str
     recorded: int
     file_index: int = 0
+    # A v3 selection is cumulative. The immutable qB creation binding and the
+    # later single-episode submission have distinct history ids and timestamps.
+    creation_id: int | None = None
+    created: int | None = None
+    previous_files: frozenset[int] = frozenset()
 
 
-def _selection(history, target):
+def _indices(history, downloader):
     note = history.note
-    if not isinstance(note, Mapping):
-        return None
-    subscription = note.get("subscription_download")
-    selection = note.get("confirmed_selection")
-    if not isinstance(subscription, Mapping) or not isinstance(selection, Mapping):
-        return None
+    selection = note.get("confirmed_selection") if isinstance(note, Mapping) else None
+    if not isinstance(selection, Mapping) or selection.get("version") != 3:
+        raise Unavailable("unsupported", "selection_version")
     selections = selection.get("downloaders")
+    ranges = selections.get(downloader) if isinstance(selections, Mapping) else None
+    if not isinstance(ranges, (list, tuple)) or not ranges:
+        raise Unavailable("unsupported", "selection_missing")
+    # Validate the compact ranges before expanding. Never trust a file index
+    # from the client or treat an episode number as a qB file number.
+    result = set()
+    end = -1
+    for pair in ranges:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise Unavailable("unsupported", "selection_ranges")
+        first, last = pair
+        if not (
+            type(first) is int and type(last) is int and end < first <= last < 2**31
+            and len(result) + last - first + 1 <= 65536
+        ):
+            raise Unavailable("unsupported", "selection_ranges")
+        result.update(range(first, last + 1))
+        end = last
+    return frozenset(result)
+
+
+def _submission(history, target):
+    subscription = history.note.get("subscription_download") if isinstance(history.note, Mapping) else None
     if not (
-        history.type == "电视剧"
+        isinstance(subscription, Mapping)
+        and history.type == "电视剧"
         and history.media_source == target.media_source
         and history.media_id == target.media_id
         and history.seasons == f"S{target.season:02}"
@@ -108,56 +135,67 @@ def _selection(history, target):
         and subscription.get("submission_type") == "initial"
         and tuple(subscription.get("initial_episodes") or ()) == (target.episode,)
         and not subscription.get("upgrade_episodes")
-        and selection.get("version") == 3
-        and isinstance(selections, Mapping)
-        # MP retains earlier selections for the same hash on other downloaders.
-        and target.downloader in selections
     ):
-        return None
-    # The v3 receipt stores inclusive ranges of qB file indices. Only MP may
-    # select the file; episode numbers and torrent titles are not file indices.
-    ranges = selections[target.downloader]
-    if not isinstance(ranges, (list, tuple)) or len(ranges) != 1:
-        return None
-    pair = ranges[0]
-    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-        return None
-    first, last = pair
-    if type(first) is int and type(last) is int and 0 <= first == last:
-        return first
-    return None
+        raise Unavailable("unsupported", "episode_receipt")
+    return _indices(history, target.downloader)
 
 
-def resolve(actor, target, history_by_id, owned_tasks):
+def _timestamp(date):
+    try:
+        return int(time.mktime(time.strptime(date, "%Y-%m-%d %H:%M:%S")))
+    except (TypeError, ValueError, OverflowError):
+        raise Unavailable("unsupported", "receipt_time") from None
+
+
+def resolve(actor, target, history_by_id, owned_tasks, previous_history=None):
     history = history_by_id(target.history_id)
     if history is None:
-        raise Unavailable("gone")
+        raise Unavailable("gone", "history_missing")
     infohash = history.download_hash
     if (
         history.id != target.history_id
         or history.downloader != target.downloader
         or not re.fullmatch("[0-9a-f]{40}", infohash or "")
     ):
-        raise Unavailable("unsupported")
+        raise Unavailable("unsupported", "download_identity")
     key = (target.downloader, infohash)
-    # 3.4.1 writes this binding in the same transaction as a NEW task only. Reuse does
-    # not update the binding; a subsequent creation of the same hash replaces it.
     owned = owned_tasks(actor.owner, [key]).get(key)
-    if (
-        not owned
-        or owned.id != target.history_id
-        or owned.downloader != target.downloader
-        or owned.download_hash != infohash
-        or owned.date != history.date
-    ):
-        raise Unavailable("unsupported")
-    index = _selection(owned, target)
-    if index is None:
-        raise Unavailable("unsupported")
-    recorded = int(time.mktime(time.strptime(owned.date, "%Y-%m-%d %H:%M:%S")))
+    if not owned or owned.downloader != target.downloader or owned.download_hash != infohash:
+        raise Unavailable("unsupported", "task_owner")
+    recorded = _timestamp(history.date)
     if not target.created_at - 10 <= recorded <= int(time.time()) + 10:
-        raise Unavailable("unsupported")
-    return Binding(actor, target, infohash, recorded, index)
+        raise Unavailable("unsupported", "receipt_time")
+    if owned.id == history.id:
+        if owned.date != history.date:
+            raise Unavailable("unsupported", "receipt_time")
+        selected = _submission(owned, target)
+        if len(selected) != 1:
+            raise Unavailable("unsupported", "selection_multiple")
+        return Binding(actor, target, infohash, recorded, next(iter(selected)))
+
+    # MP only records the stable owner on task creation. An append must be
+    # issued by that same local user, on the same show, season and incarnation.
+    if not (
+        target.season_packs and owned.id < history.id and owned.date <= history.date
+        and actor.name and history.username == actor.name and owned.username == actor.name
+        and owned.type == history.type and owned.media_source == history.media_source
+        and owned.media_id == history.media_id and owned.seasons == history.seasons
+    ):
+        raise Unavailable("unsupported", "append_identity")
+    selected = _submission(history, target)
+    previous = owned if history.id == owned.id + 1 else previous_history(history) if previous_history else None
+    if not (
+        previous and owned.id <= previous.id < history.id
+        and previous.download_hash == infohash and previous.downloader == target.downloader
+        and owned.date <= previous.date <= history.date
+    ):
+        raise Unavailable("unsupported", "append_previous")
+    before = _indices(previous, target.downloader)
+    if not before < selected or len(selected) != len(before) + 1:
+        raise Unavailable("unsupported", "append_ambiguous")
+    return Binding(
+        actor, target, infohash, recorded, next(iter(selected - before)), owned.id, _timestamp(owned.date), before,
+    )
 
 
 def transferred_file(binding, meta, records):
@@ -259,19 +297,21 @@ class Control:
         if self.tickets.closed or not self.tickets.enabled():
             raise denied(403)
         if target.downloader != self.name:
-            raise Unavailable("unsupported")
+            raise Unavailable("unsupported", "downloader")
         return self.resolve_binding(actor, target)
 
     def _create(self, binding):
         instance, mounts = self.connection()
         if instance is None or not mounts:
-            raise Unavailable("unsupported")
+            raise Unavailable("unsupported", "mount_configuration")
         source = TorrentSource(
             self.client(instance), binding.infohash, mounts,
-            selected=binding.file_index, season_packs=binding.target.season_packs,
+            selected=binding.file_index, season_packs=binding.target.season_packs, previous=binding.previous_files,
         )
-        if not binding.target.created_at - 10 <= source.meta.added <= binding.recorded + 10:
-            raise Unavailable("unsupported")
+        earliest = binding.created if binding.created is not None else binding.target.created_at
+        latest = binding.created if binding.created is not None else binding.recorded
+        if not earliest - 10 <= source.meta.added <= latest + 10:
+            raise Unavailable("unsupported", "task_time")
 
         def authorized():
             try:
@@ -345,24 +385,47 @@ class Control:
                         del self.entries[binding]
                 raise Unavailable("gone")
             source = session.source
-            snap = source.progress()
-            prefix = source.prefix()
+            try:
+                snap = source.progress()
+            except Unavailable as error:
+                # A missing qB row can be temporary. Never recycle a source with
+                # a live player: it may still need the original handoff hashes.
+                if error.state == "gone" and not self.tickets.has_players(session):
+                    with self.lock:
+                        if self.entries.get(binding) is entry:
+                            del self.entries[binding]
+                    source.retire()
+                raise
+            prefix = source.meta.boundary(next(
+                (i for i, state in enumerate(snap.states) if state != 2), len(snap.states)
+            ))
+            pending = None
             if entry.video is None or entry.duration is None:
-                probe = inspect_startup(source)
-                if probe is not None:
-                    entry.video, entry.duration = probe
+                try:
+                    probe = inspect_startup(source)
+                except Unavailable as error:
+                    if error.state not in ("pending", "moving", "unavailable", "mismatch"):
+                        raise
+                    pending = error.reason
+                else:
+                    if probe is not None:
+                        entry.video, entry.duration = probe
             forecast = entry.history.assess(snap, source.meta, entry.duration)
-            ready = entry.video is not None and forecast.ready
+            ready = pending is None and entry.video is not None and forecast.ready
             return {
                 "state": "startable" if ready else "waiting",
                 "source_id": session.source_id,
                 "candidate_prefix_bytes": prefix,
                 "size_bytes": source.meta.size,
+                "completed_bytes": completed_bytes(snap.states, source.meta),
+                "retryable": True,
                 "video_stream_index": entry.video,
                 "retry_after_s": 2,
                 "duration_s": entry.duration,
                 "minimum_duration_s": forecast.minimum_duration_s,
-                "reason": None if ready else forecast.reason or "pending",
+                "reason": None if ready else pending or (
+                    ("startup_probe" if prefix else "head_missing") if entry.video is None else forecast.reason
+                ),
             }
 
     def open(self, actor, request):
@@ -446,6 +509,7 @@ def control_routes(control, current, unavailable_reason=None):
             {
                 "protocol_version": 1,
                 "season_packs": True,
+                "episode_progress": True,
                 "plugin_version": VERSION,
                 "reason": None if enabled else (unavailable_reason or "disabled"),
                 "enabled": enabled,
@@ -463,9 +527,19 @@ def control_routes(control, current, unavailable_reason=None):
             raise
         except Unavailable as error:
             state = {"gone": "gone", "unsupported": "unsupported", "corrupt": "unsupported"}
-            result = {"state": state.get(error.state, "waiting"), "reason": error.state, "retry_after_s": 2}
+            # Only immutable receipt/torrent failures suppress further polling.
+            # qB may still be populating its file list or changing its selection.
+            retryable = error.reason not in {
+                "download_identity", "episode_receipt", "receipt_time", "append_identity", "append_ambiguous",
+                "selection_version", "selection_ranges", "selection_multiple", "pack_client",
+                "torrent_format", "container", "file_path", "duplicate_path", "corrupt",
+            }
+            result = {
+                "state": state.get(error.state, "waiting"), "reason": error.reason,
+                "retryable": retryable, "retry_after_s": 10 if error.state in ("gone", "unsupported") else 2,
+            }
         except Exception:  # noqa: BLE001 - contain host and downloader errors at the HTTP boundary
-            result = {"state": "waiting", "reason": "unavailable", "retry_after_s": 5}
+            result = {"state": "waiting", "reason": "unavailable", "retryable": True, "retry_after_s": 5}
         return JSONResponse(result, headers=PRIVATE)
 
     def open_stream(body: OpenRequest, actor: Actor = actor_dependency):

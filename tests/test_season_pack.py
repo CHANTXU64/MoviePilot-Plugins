@@ -109,12 +109,126 @@ class SeasonPackTests(unittest.TestCase):
 
     def binding(self, actor, target):
         def owned(owner, keys):
-            return {keys[0]: self.record} if owner == self.actor.owner else {}
+            return {keys[0]: getattr(self, "created", self.record)} if owner == self.actor.owner else {}
 
-        return resolve(actor, target, lambda _: self.record, owned)
+        return resolve(actor, target, lambda _: self.record, owned, lambda _: getattr(self, "previous", None))
 
     def source(self, **kw):
         return TorrentSource(self.qb, self.infohash, self.mounts, selected=1, **kw)
+
+    def prepare_append(self):
+        self.actor = Actor(4, "local-owner", "viewer")
+        self.record.username = self.actor.name
+        self.selection["qb"] = [[0, 1]]
+        self.files[0]["priority"] = 1
+        self.row.update(time_active=86400, eta=99999)
+        (self.root / "pack/ep04.mkv").write_bytes(b"XXXXXX")
+        original = SimpleNamespace(**vars(self.record))
+        original.id = self.record.id - 1
+        original.episodes = "E04"
+        original.episode_group = "previous-group"
+        original.note = {"confirmed_selection": {"version": 3, "downloaders": {"qb": [[0, 0]]}}}
+        self.created = original
+        self.record.date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        self.row["added_on"] = int(time.time()) - 3600
+        original.date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.row["added_on"]))
+
+    def test_append_counts_only_new_episode_and_verifies_neighbor_without_parts(self):
+        self.prepare_append()
+        self.parts.unlink()
+        self.states[:] = [2, 2, 0, 0, 0]
+        source = TorrentSource(self.qb, self.infohash, self.mounts, selected=1, season_packs=True,
+                               previous=frozenset({0}))
+        snap = source.progress()
+        self.assertIsNone(snap.active)
+        self.assertIsNone(snap.eta)
+        self.assertEqual(source.read(0, 8), b"ab")
+        client, _ = self.client_for_episode()
+        target = self.target.model_dump()
+        with patch("trialstream.control.inspect_startup", return_value=(0, 90)):
+            status = client.post("/status", json=target).json()
+            self.assertEqual(status["state"], "waiting")
+            self.assertEqual(status["completed_bytes"], 2)
+            self.assertEqual(status["size_bytes"], 8)
+            self.assertEqual(status["candidate_prefix_bytes"], 2)
+        self.states[2:4] = [2, 2]
+        self.parts.write_bytes(bytes(1024) + b"\0\0YY")
+        query = {"target": target, "source_id": status["source_id"], "request_id": "append"}
+        with patch("trialstream.control.startup", return_value=0):
+            grant = client.post("/open", json=query)
+            self.assertEqual(grant.status_code, 200)
+        headers = {"X-Trial-Ticket": grant.json()["ticket"], "Range": "bytes=0-100"}
+        self.assertEqual(client.get("/stream", headers=headers).content, b"abcdefgh")
+        self.created.id += 10
+        self.assertEqual(client.get("/stream", headers=headers).status_code, 403)
+
+    def test_append_never_uses_an_unverified_neighbor(self):
+        self.prepare_append()
+        self.parts.unlink()
+        adjacent = self.root / "pack/ep04.mkv"
+        adjacent.write_bytes(b"XXXXZZ")
+        for symlink in (False, True):
+            if symlink:
+                adjacent.unlink()
+                real = self.root / "outside"
+                real.write_bytes(b"XXXXXX")
+                adjacent.symlink_to(real)
+            source = TorrentSource(self.qb, self.infohash, self.mounts, selected=1, season_packs=True,
+                                   previous=frozenset({0}))
+            with patch("trialstream.source.time.sleep"), self.assertRaisesRegex(Unavailable, "corrupt"):
+                source.read(0, 2)
+
+    def test_append_requires_owner_same_user_and_exactly_one_new_index(self):
+        self.prepare_append()
+        self.assertEqual(self.binding(self.actor, self.target).file_index, 1)
+        for actor in (Actor(1, "another", "viewer"), Actor(4, "local-owner", "other")):
+            with self.assertRaises(Unavailable):
+                self.binding(actor, self.target)
+        for selection in ([[0, 2]], [[0, 0]], [[1, 1]], [[0, 1], [1, 2]], [[0, 2**40]]):
+            self.selection["qb"] = selection
+            with self.assertRaises(Unavailable):
+                self.binding(self.actor, self.target)
+        self.selection["qb"] = [[0, 1]]
+        self.created.media_id = "other"
+        with self.assertRaises(Unavailable):
+            self.binding(self.actor, self.target)
+
+    def test_append_uses_previous_receipt_even_with_interleaved_history_and_nonsequential_files(self):
+        self.prepare_append()
+        self.created.id -= 4
+        previous = SimpleNamespace(**vars(self.created))
+        previous.id += 2
+        previous.note = {"confirmed_selection": {"version": 3, "downloaders": {"qb": [[0, 0], [2, 2]]}}}
+        self.selection["qb"] = [[0, 2]]
+        with self.assertRaises(Unavailable):
+            self.binding(self.actor, self.target)
+        self.previous = previous
+        self.assertEqual(self.binding(self.actor, self.target).file_index, 1)
+        previous.download_hash = "b" * 40
+        with self.assertRaises(Unavailable):
+            self.binding(self.actor, self.target)
+
+    def test_status_reason_and_retry_policy_are_distinct_and_do_not_leak_paths(self):
+        client, _ = self.client_for_episode()
+        target = self.target.model_dump()
+
+        def check(reason, retry):
+            reply = client.post("/status", json=target).json()
+            self.assertEqual(reply["reason"], reason)
+            self.assertEqual(reply["retryable"], retry)
+            self.assertNotIn(self.infohash, str(reply))
+            self.assertNotIn("ep05", str(reply))
+
+        with patch.dict(self.files[1], priority=0):
+            check("file_priority", True)
+        with patch.dict(self.files[1], name="pack/ep05.avi"):
+            check("container", False)
+        with patch.dict(self.files[2], piece_range=[0, 4]):
+            check("piece_layout", True)
+        with patch.dict(self.row, content_path="/other"):
+            check("content_root", True)
+        with patch("trialstream.control.inspect_startup", return_value=(0, 90)):
+            check(None, True)
 
     def test_first_and_last_episode_use_only_the_selected_side_of_a_shared_piece(self):
         for index, data, states, slot, pieces in (

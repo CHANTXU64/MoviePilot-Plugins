@@ -11,7 +11,7 @@ from app.api.dependencies.auth import get_current_active_superuser
 from app.application.directory import DirectoryHelper
 from app.application.downloader import DownloaderHelper
 from app.runtime.version import get_app_version
-from app.sdk.queries import get_download_history
+from app.sdk.queries import get_download_history, list_download_history
 from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
@@ -43,6 +43,16 @@ def _library_mounts():
         return library_mounts(DirectoryHelper().get_local_library_dirs())
     except (RuntimeError, ValueError):
         return ()
+
+
+def _previous_history(history):
+    # The hash filter is server-side. Never infer a previous selection from
+    # unrelated episodes or from the current priorities in qB.
+    page = list_download_history({"download_hash": history.download_hash}, {"count": 200})
+    return max(
+        (row for row in page.items if row.downloader == history.downloader and row.id < history.id),
+        key=lambda row: row.id, default=None,
+    )
 
 
 def _service(name):
@@ -130,7 +140,8 @@ class Plugin:
             if not self._users or Actor.from_user(self._users.get_by_id(actor.user_id)) != actor:
                 raise denied(403)
             return resolve(
-                actor, target, get_download_history, self.chain.download_history_repository.get_owned_tasks
+                actor, target, get_download_history, self.chain.download_history_repository.get_owned_tasks,
+                _previous_history,
             )
 
         # Anonymous ticket checks and playback locks must never trigger a Web API probe.
