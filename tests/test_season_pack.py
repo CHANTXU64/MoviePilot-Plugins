@@ -162,6 +162,124 @@ class SeasonPackTests(unittest.TestCase):
         self.created.id += 10
         self.assertEqual(client.get("/stream", headers=headers).status_code, 403)
 
+    def test_new_neighbor_after_open_verifies_uncached_tail_and_handoff(self):
+        self.states[3] = 0
+        stream = self.source(season_packs=True)
+        moved = self.source(season_packs=True)
+        for source in (stream, moved):
+            source.progress()
+        self.files[2]["priority"] = 1
+        self.states[3] = 2
+        self.parts.unlink()
+        (self.root / "pack/ep06.mkv.!qB").write_bytes(b"YY")
+        stream.progress(force=True, renewing=True)
+        self.assertEqual(stream.read(6, 8), b"gh")
+        self.video.rename(self.root / "organized.mkv")
+        self.assertEqual(
+            moved.handoff_hashes({"path": "/downloads/organized.mkv"}, lambda: self.mounts),
+            tuple(map(digest, (b"ab", b"cdef", b"gh"))),
+        )
+
+    def test_shared_piece_combines_both_directories_and_skipped_subtitles(self):
+        self.prepare_append()
+        self.row.update(download_path="/downloads", save_path="/downloads/final")
+        (self.root / "final/pack").mkdir(parents=True)
+        (self.root / "pack/ep04.mkv").unlink()
+        (self.root / "final/pack/ep04.mkv").write_bytes(b"XXXXX")
+        (self.root / "pack/ep06.mkv.!qB").write_bytes(b"YYYYY")
+        self.files[0]["size"] = self.files[2]["size"] = 5
+        self.files.insert(1, dict(name="pack/ep04.ass", size=1, priority=0, piece_range=[1, 1]))
+        self.files.insert(3, dict(name="pack/ep05.ass", size=1, priority=0, piece_range=[3, 3]))
+        for i, item in enumerate(self.files):
+            item["index"] = i
+
+        def source():
+            return TorrentSource(self.qb, self.infohash, self.mounts, selected=2, season_packs=True,
+                                 previous=frozenset({0}))
+
+        # Left is X from disk + X from slot 1. Right is Y from slot 0 + Y from disk.
+        self.parts.write_bytes(bytes(1024) + b"\0\0Y\0\0X\0\0")
+        self.assertEqual(source().read(0, 8), b"abcdefgh")
+        self.parts.write_bytes(bytes(1024) + b"\0\0Y\0\0Z\0\0")
+        with patch("trialstream.source.time.sleep"), self.assertRaisesRegex(Unavailable, "corrupt"):
+            source().read(0, 2)
+
+    def test_late_slot_table_and_newly_selected_neighbor_share_the_tail(self):
+        # The next video starts partway through the piece after a skipped subtitle.
+        self.files[2]["size"] = 5
+        self.files[2]["index"] = 3
+        self.files.insert(2, dict(index=2, name="pack/ep05.ass", size=1, priority=0, piece_range=[3, 3]))
+        self.states[3] = 0
+        source = self.source(season_packs=True)
+        moved = self.source(season_packs=True)
+        source.progress()
+        moved.progress()
+        self.states[3] = 2
+        self.files[3]["priority"] = 1
+        (self.root / "pack/ep06.mkv.!qB").write_bytes(b"Y")
+        (self.root / "pack/ep05.ass").write_bytes(b"\0")
+        header = struct.pack(">IIiiiii", 5, 4, 0, 1, -1, -1, -1)
+        self.parts.write_bytes(header.ljust(1024, b"\0") + bytes(8) + b"\0\0Y")
+        source.progress(force=True, renewing=True)
+        self.assertEqual(source.read(6, 8), b"gh")
+
+        # qB is removed before the other player can refresh file priorities.
+        self.video.rename(self.root / "organized.mkv")
+        self.assertEqual(
+            moved.handoff_hashes({"path": "/downloads/organized.mkv"}, lambda: self.mounts),
+            tuple(map(digest, (b"ab", b"cdef", b"gh"))),
+        )
+
+    def test_unmapped_slot_outside_scan_budget_waits_then_verifies_after_flush(self):
+        self.files[2].update(size=386, piece_range=[3, 99])
+        self.row["total_size"] = 400
+        self.states[3] = 0
+        self.states.extend([0] * 95)
+        self.hashes.extend(["0" * 40] * 95)
+        self.qb.torrents_properties = lambda **_: {
+            "infohash_v1": self.infohash, "total_size": 400, "piece_size": 4, "pieces_num": 100,
+        }
+        # 100 slots, but the table does not identify slot 50 until the next flush.
+        slots = bytearray(400)
+        slots[200:202] = b"XX"
+        header = bytearray(struct.pack(">II", 100, 4) + b"\xff" * 1016)
+        self.parts.write_bytes(header + slots)
+        source = self.source(season_packs=True)
+        with self.assertRaisesRegex(Unavailable, "pending"):
+            source.read(0, 2)
+        struct.pack_into(">I", header, 12, 50)
+        self.parts.write_bytes(header + slots)
+        self.assertEqual(source.read(0, 2), b"ab")
+
+    def test_stale_temporary_video_and_unselected_placeholder_cannot_mask_valid_slices(self):
+        self.prepare_append()
+        self.row.update(download_path="/downloads", save_path="/downloads/final")
+        (self.root / "final/pack").mkdir(parents=True)
+        (self.root / "final/pack/ep04.mkv").write_bytes(b"XXXXX")
+        (self.root / "pack/ep04.mkv").write_bytes(b"ZZZZZ")
+        (self.root / "pack/ep04.ass").write_bytes(b"\0")
+        self.files[0]["size"] = 5
+        self.files.insert(1, dict(name="pack/ep04.ass", size=1, priority=0, piece_range=[1, 1]))
+        for i, item in enumerate(self.files):
+            item["index"] = i
+        self.parts.write_bytes(bytes(1024) + b"\0\0YY\0X\0\0")
+        source = TorrentSource(self.qb, self.infohash, self.mounts, selected=2, season_packs=True,
+                               previous=frozenset({0}))
+        self.assertEqual(source.read(0, 2), b"ab")
+
+    def test_append_allows_metadata_delay_but_rejects_readded_or_old_task(self):
+        self.prepare_append()
+        for lag in (11, 60, -10, 61, -11):
+            self.created.date = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.row["added_on"] + lag))
+            client, _ = self.client_for_episode()
+            with self.subTest(lag=lag), patch("trialstream.control.inspect_startup", return_value=(0, 90)):
+                reply = client.post("/status", json=self.target.model_dump()).json()
+                if -10 <= lag <= 60:
+                    self.assertEqual(reply["state"], "startable")
+                else:
+                    self.assertEqual(reply["reason"], "task_time")
+                    self.assertFalse(reply["retryable"])
+
     def test_append_never_uses_an_unverified_neighbor(self):
         self.prepare_append()
         self.parts.unlink()
@@ -219,6 +337,9 @@ class SeasonPackTests(unittest.TestCase):
             self.assertNotIn(self.infohash, str(reply))
             self.assertNotIn("ep05", str(reply))
 
+        for reason in ("piece_size", "piece_count", "hash_count", "piece_hashes", "torrent_size", "task_time"):
+            with patch.object(TorrentSource, "__init__", side_effect=Unavailable("unsupported", reason)):
+                check(reason, False)
         with patch.dict(self.files[1], priority=0):
             check("file_priority", True)
         with patch.dict(self.files[1], name="pack/ep05.avi"):

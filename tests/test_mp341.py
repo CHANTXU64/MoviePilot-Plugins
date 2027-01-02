@@ -59,6 +59,41 @@ class AdapterTests(unittest.TestCase):
             action(*args)
         self.assertEqual(error.exception.status_code, expected)
 
+    def test_previous_history_scans_by_id_past_current_and_skips_other_clients(self):
+        def record(number, client="qb"):
+            return SimpleNamespace(id=number, downloader=client, download_hash="a" * 40)
+
+        history = record(300)
+        records = [record(i) for i in range(699, 299, -1)] + [record(299, "other"), record(295)]
+
+        def page(filters, request):
+            self.assertEqual(filters, {"download_hash": history.download_hash})
+            self.assertEqual(request["sort"], {"field": "id", "direction": "desc"})
+            start = (request["page"] - 1) * 200
+            return SimpleNamespace(items=records[start:start + 200], total=len(records),
+                                   has_next=start + 200 < len(records))
+
+        with patch.object(mp341, "list_download_history", side_effect=page):
+            self.assertEqual(mp341._previous_history(history).id, 295)
+            records.remove(history)
+            self.assertIsNone(mp341._previous_history(history))
+
+    def test_history_change_between_pages_does_not_revoke_ticket(self):
+        self.current()
+        tickets = self.plugin._control.tickets
+        source = SimpleNamespace(meta=SimpleNamespace(size=8))
+        current = SimpleNamespace(id=9, downloader="qb", download_hash="a" * 40)
+        older = SimpleNamespace(id=2, downloader="qb", download_hash=current.download_hash)
+        first = SimpleNamespace(items=[current], total=201, has_next=True)
+        shifted = SimpleNamespace(items=[older], total=202, has_next=False)
+        last = SimpleNamespace(items=[older], total=201, has_next=False)
+        session = Session("sample", source, lambda: mp341._previous_history(current) == older)
+        with patch.object(mp341, "list_download_history", side_effect=[first, last, first, shifted, first, last]):
+            grant = tickets.issue(session, "first")
+            read = Request({"type": "http", "headers": [(b"x-trial-ticket", grant["ticket"].encode())]})
+            self.status(503, tickets.require, read)
+            self.assertIs(tickets.require(read), session)
+
     def test_capability_distinguishes_disabled_configuration_and_available(self):
         def capability():
             route = next(r for r in self.plugin.get_api() if r["path"] == "/capabilities")
@@ -66,7 +101,7 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.13")
+        self.assertEqual(ready["plugin_version"], "0.1.14")
         self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])

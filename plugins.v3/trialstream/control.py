@@ -19,7 +19,7 @@ from .index import inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.13"
+VERSION = "0.1.14"
 
 
 class Target(BaseModel):
@@ -308,9 +308,13 @@ class Control:
             self.client(instance), binding.infohash, mounts,
             selected=binding.file_index, season_packs=binding.target.season_packs, previous=binding.previous_files,
         )
-        earliest = binding.created if binding.created is not None else binding.target.created_at
-        latest = binding.created if binding.created is not None else binding.recorded
-        if not earliest - 10 <= source.meta.added <= latest + 10:
+        # MP can wait for magnet metadata and selection confirmation before it
+        # records the first receipt. Never extend the upper bound to the append.
+        if binding.created is None:
+            earliest, latest = binding.target.created_at - 10, binding.recorded + 10
+        else:
+            earliest, latest = binding.created - 60, binding.created + 10
+        if not earliest <= source.meta.added <= latest:
             raise Unavailable("unsupported", "task_time")
 
         def authorized():
@@ -533,6 +537,7 @@ def control_routes(control, current, unavailable_reason=None):
                 "download_identity", "episode_receipt", "receipt_time", "append_identity", "append_ambiguous",
                 "selection_version", "selection_ranges", "selection_multiple", "pack_client",
                 "torrent_format", "container", "file_path", "duplicate_path", "corrupt",
+                "piece_size", "piece_count", "hash_count", "piece_hashes", "torrent_size", "task_time",
             }
             result = {
                 "state": state.get(error.state, "waiting"), "reason": error.reason,

@@ -209,6 +209,7 @@ class TorrentSource:
         self._edge_hashes = {}
         self._edge_retry = {}
         self._roots = ()
+        self._wanted = previous
 
     def _row(self, infohash):
         rows = self._client.torrents_info(torrent_hashes=[infohash])
@@ -273,6 +274,7 @@ class TorrentSource:
         else:
             raise Unavailable("unsupported", "content_root")
         self._roots = (root, *(r for r in roots if r != root))
+        self._wanted = {i for i, item in enumerate(files) if item["priority"] > 0}
         values = self._client.torrents_piece_states(torrent_hash=m.infohash)
         _require(
             len(values) == m.piece_count and all(type(x) is int and x in (0, 1, 2) for x in values),
@@ -425,62 +427,103 @@ class TorrentSource:
             for fd in found:
                 os.close(fd)
 
-    def _neighbor(self, number, size, *, tail):
-        """Only the bytes required for a shared piece, never a new stream source."""
-        if not size:
-            return b""
-        if number not in self._previous or not self._roots:
-            return None
-        name, length = self.meta.files[number]
-        if length < size:
-            return None
-        path = self._roots[0] / name
-        mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
-        if len(mounts) != 1:
-            return None
-        for candidate in (path, path.with_name(path.name + ".!qB")):
-            try:
-                fd = mounts[0].open(candidate)
-                try:
-                    st = os.fstat(fd)
-                    if stat.S_ISREG(st.st_mode) and st.st_size <= length:
-                        data = os.pread(fd, size, length - size if tail else 0)
-                        if len(data) == size:
-                            return data
-                finally:
-                    os.close(fd)
-            except (OSError, Unavailable):
+    def _neighbor_bytes(self, name, length, offset, count, reverse):
+        # The adjacent file may have finished in a different directory already.
+        for root in reversed(self._roots) if reverse else self._roots:
+            path = root / name
+            mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
+            if len(mounts) != 1:
                 continue
+            paths = (path, path.with_name(path.name + ".!qB"))
+            for candidate in reversed(paths) if reverse else paths:
+                try:
+                    fd = mounts[0].open(candidate)
+                    try:
+                        st = os.fstat(fd)
+                        if stat.S_ISREG(st.st_mode) and offset + count <= st.st_size <= length:
+                            data = os.pread(fd, count, offset)
+                            if len(data) == count:
+                                return data
+                    finally:
+                        os.close(fd)
+                except (OSError, Unavailable):
+                    continue
         return None
 
-    def _part_matches(self, fd, number, left, right, prefix, suffix, matches):
-        """libtorrent v1 puts bytes of skipped files in .<infohash>.parts.
+    def _neighbors(self, size, *, before, reverse):
+        """Disk slices relative to this side of the piece. Leave gaps for .parts."""
+        files = self.meta.files
+        number = self.meta.file_index
+        remaining = size
+        slices = []
+        # Bound speculative opens on torrents with thousands of tiny attachments.
+        for _ in range(64):
+            if not remaining:
+                break
+            number += -1 if before else 1
+            name, length = files[number]
+            count = min(remaining, length)
+            data = self._neighbor_bytes(name, length, length - count if before else 0, count, reverse)
+            if data is not None:
+                start = remaining - count if before else size - remaining
+                # A handoff may outlive qB before the last priority refresh.
+                # A neighboring video is a candidate even then. This only
+                # orders digest checks and never grants playback permission.
+                rank = 0 if number in self._wanted else 1 if name.lower().endswith((".mp4", ".mkv")) else 2
+                slices.append((start, data, rank))
+            remaining -= count
+        return slices[::-1] if before else slices
 
-        Its big-endian slot table can lag active writes. A fresh single-selection
-        download needs at most two slots. Neither a slot nor its header is trusted:
-        only the original whole-piece digest can authenticate the file slice.
-        """
+    @staticmethod
+    def _side_candidates(raw, slices):
+        # The slot may be stale, or an unselected file may just be a placeholder.
+        # Overlay selected files, then videos, then remaining files. Try each
+        # distinct group once, without enumerating every combination.
+        yield raw
+        if not slices:
+            return
+        for priority in (sorted({s[2] for s in slices}) if raw else (2,)):
+            merged = bytearray(raw)
+            for start, data, rank in slices:
+                if rank > priority:
+                    continue
+                if start > len(merged):
+                    break  # Never fill a missing span with invented zeroes.
+                merged[start:start + len(data)] = data
+            if merged != raw:
+                yield merged
+
+    def _part_matches(self, fd, number, left, right, matches):
+        """Try the recorded libtorrent v1 slot first. Later appends may use
+        slots beyond the first two before the big-endian table is flushed."""
         m = self.meta
         header = (8 + 4 * m.piece_count + 1023) // 1024 * 1024
-        slots = [0, 1]
+        length = min(m.piece_size, m.total_size - number * m.piece_size)
+        occupied = max(0, os.fstat(fd).st_size - header)
+        count = min(m.piece_count, (occupied + m.piece_size - 1) // m.piece_size)
+        # Bound both the number of reads and the amount hashed while holding the
+        # source lock. Newly allocated slots often sit at the end of the file.
+        limit = min(64, (64 << 20) // m.piece_size)
+        slots = []
         if os.pread(fd, 8, 0) == struct.pack(">II", m.piece_count, m.piece_size):
             entry = os.pread(fd, 4, 8 + 4 * number)
             if len(entry) == 4:
                 slot = int.from_bytes(entry, "big")
-                if slot < m.piece_count:
-                    slots.insert(0, slot)
-        length = min(m.piece_size, m.total_size - number * m.piece_size)
+                if slot < count:
+                    slots.append(slot)
+        incomplete = not slots and count > limit
+        if count > limit:
+            slots.extend(range(limit // 2))
+            slots.extend(range(count - (limit - limit // 2), count))
+        else:
+            slots.extend(range(count))
         for slot in dict.fromkeys(slots):
             base = header + slot * m.piece_size
             before = os.pread(fd, left, base) if left else b""
             after = os.pread(fd, right, base + length - right) if right else b""
             if matches(before, after):
                 return True
-            if prefix is not None and suffix is None and matches(prefix, after):
-                return True
-            if suffix is not None and prefix is None and matches(before, suffix):
-                return True
-        return False
+        return None if incomplete else False
 
     def _verify_edge(self, index, data):
         m = self.meta
@@ -488,39 +531,54 @@ class TorrentSource:
         left = m.piece_offset if index == 0 else 0
         right = min(m.piece_size, m.total_size - number * m.piece_size) - left - len(data)
 
-        def matches(before, after):
-            if before is None or after is None or len(before) != left or len(after) != right:
+        def verified(before, after):
+            if len(before) != left or len(after) != right:
                 return False
             digest = hashlib.sha1(before)
             digest.update(data)
             digest.update(after)
             return digest.digest() == m.digests[index]
 
-        # When qB selects the next episode it can move the shared bytes
-        # out of .parts into the adjacent file. Both paths require the v1 digest.
-        prefix = self._neighbor(m.file_index - 1, left, tail=True)
-        suffix = self._neighbor(m.file_index + 1, right, tail=False)
-        if matches(prefix, suffix):
-            self._edge_hashes[index] = hashlib.sha1(data).digest()
-            return
-        for root in self._roots:
-            path = root / f".{m.infohash}.parts"
-            mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
-            if len(mounts) != 1:
-                continue
-            try:
-                fd = mounts[0].open(path)
+        # Prefer selected files over unselected placeholders. If a move left
+        # stale copies in the active directory, also try the other root first.
+        waiting = False
+        for reverse in (False, True):
+            prefix = self._neighbors(left, before=True, reverse=reverse)
+            suffix = self._neighbors(right, before=False, reverse=reverse)
+
+            def matches(before, after):
+                return any(
+                    verified(head, tail)
+                    for head in self._side_candidates(before, prefix)
+                    for tail in self._side_candidates(after, suffix)
+                )
+
+            if matches(b"", b""):
+                self._edge_hashes[index] = hashlib.sha1(data).digest()
+                return
+            for root in self._roots:
+                path = root / f".{m.infohash}.parts"
+                mounts = [mount for mount in self._mounts if path.is_relative_to(mount.remote)]
+                if len(mounts) != 1:
+                    continue
                 try:
-                    if stat.S_ISREG(os.fstat(fd).st_mode) and self._part_matches(
-                        fd, number, left, right, prefix, suffix, matches,
-                    ):
-                        self._edge_hashes[index] = hashlib.sha1(data).digest()
-                        return
-                finally:
-                    os.close(fd)
-            except OSError:
-                continue
-        # No adjacent bytes from a different episode may be sent to the client.
+                    fd = mounts[0].open(path)
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            continue
+                        result = self._part_matches(fd, number, left, right, matches)
+                        if result:
+                            self._edge_hashes[index] = hashlib.sha1(data).digest()
+                            return
+                        waiting |= result is None
+                    finally:
+                        os.close(fd)
+                except (OSError, Unavailable):
+                    continue
+            if not prefix and not suffix:
+                break
+        if waiting:
+            raise Unavailable("pending", "shared_piece")
         raise Unavailable("mismatch")
 
     def handoff_hashes(self, item, library_mounts):

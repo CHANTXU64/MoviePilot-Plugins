@@ -46,13 +46,29 @@ def _library_mounts():
 
 
 def _previous_history(history):
-    # The hash filter is server-side. Never infer a previous selection from
-    # unrelated episodes or from the current priorities in qB.
-    page = list_download_history({"download_hash": history.download_hash}, {"count": 200})
-    return max(
-        (row for row in page.items if row.downloader == history.downloader and row.id < history.id),
-        key=lambda row: row.id, default=None,
-    )
+    # Confirm the current receipt, then take the next lower ID on this downloader.
+    # Date order is not a reliable proxy for insertion order.
+    filters = {"download_hash": history.download_hash}
+    sort = {"field": "id", "direction": "desc"}
+    number, total, found = 1, None, False
+    while True:
+        page = list_download_history(filters, {"page": number, "count": 200, "sort": sort})
+        if total is not None and page.total != total:
+            # This is a transient query failure, not a revoked binding. The
+            # ticket gate returns 503 and rechecks ownership on the next read.
+            raise RuntimeError("download history changed during pagination")
+        total = page.total
+        for row in page.items:
+            if row.id == history.id:
+                found = row.downloader == history.downloader
+            elif row.id < history.id:
+                if not found:
+                    return None
+                if row.downloader == history.downloader:
+                    return row
+        if not page.has_next or not page.items:
+            return None
+        number += 1
 
 
 def _service(name):
