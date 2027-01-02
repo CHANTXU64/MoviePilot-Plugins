@@ -19,7 +19,7 @@ from .index import can_skip_startup_gap, inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.19"
+VERSION = "0.1.20"
 
 
 class Target(BaseModel):
@@ -308,27 +308,31 @@ class Control:
             self.client(instance), binding.infohash, mounts,
             selected=binding.file_index, season_packs=binding.target.season_packs, previous=binding.previous_files,
         )
-        # MP can wait for magnet metadata and selection confirmation before it
-        # records the first receipt. Never extend the upper bound to the append.
-        if binding.created is None:
-            earliest, latest = binding.target.created_at - 10, binding.recorded + 10
-        else:
-            earliest, latest = binding.created - 60, binding.created + 10
-        if not earliest <= source.meta.added <= latest:
-            raise Unavailable("unsupported", "task_time")
+        try:
+            # MP can wait for magnet metadata and selection confirmation before it
+            # records the first receipt. Never extend the upper bound to the append.
+            if binding.created is None:
+                earliest, latest = binding.target.created_at - 10, binding.recorded + 10
+            else:
+                earliest, latest = binding.created - 60, binding.created + 10
+            if not earliest <= source.meta.added <= latest:
+                raise Unavailable("unsupported", "task_time")
 
-        def authorized():
-            try:
-                current, current_mounts = self.connection()
-                return (
-                    current is instance
-                    and current_mounts == mounts
-                    and self._resolve(binding.actor, binding.target) == binding
-                )
-            except (Unavailable, HTTPException):
-                return False
+            def authorized():
+                try:
+                    current, current_mounts = self.connection()
+                    return (
+                        current is instance
+                        and current_mounts == mounts
+                        and self._resolve(binding.actor, binding.target) == binding
+                    )
+                except (Unavailable, HTTPException):
+                    return False
 
-        return Entry(Session(secrets.token_urlsafe(24), source, authorized), time.monotonic())
+            return Entry(Session(secrets.token_urlsafe(24), source, authorized), time.monotonic())
+        except BaseException:
+            source.retire()
+            raise
 
     @contextmanager
     def _entry(self, binding, *, create=False):
@@ -397,6 +401,8 @@ class Control:
                 with self.lock:
                     if self.entries.get(binding) is entry:
                         del self.entries[binding]
+                self.tickets.revoke(session)
+                session.source.retire()
                 raise Unavailable("gone")
             source = session.source
             try:

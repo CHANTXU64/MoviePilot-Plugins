@@ -124,6 +124,10 @@ class Tickets:
             now = time.time()
             return any(s.same_source(source) and s.expires + self.HANDOFF_SECONDS > now for s in self.sessions.values())
 
+    def revoke(self, source):
+        with self.lock:
+            self.sessions = {k: v for k, v in self.sessions.items() if not v.same_source(source)}
+
     def player(self, source, session_id):
         with self.lock:
             session = self.sessions.get(session_id)

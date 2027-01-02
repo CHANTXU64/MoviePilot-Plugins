@@ -387,6 +387,12 @@ def can_skip_startup_gap(source, video_index, start, begin, end):
         return False
 
 
+def _is_opening_gap(source: TorrentSource, offset_bytes: int, begin: int) -> bool:
+    start = source.prefix()
+    first = source.gap(start) if 0 < start <= offset_bytes else None
+    return bool(first is not None and first[0] == begin and begin - start <= 8 * MIB)
+
+
 def lookup(source: TorrentSource, query: Gap) -> dict:
     waiting = {"state": "waiting", "retry_after_s": 1}
     try:
@@ -395,11 +401,8 @@ def lookup(source: TorrentSource, query: Gap) -> dict:
             source.read(query.offset_bytes, query.offset_bytes + 1)
             return {"state": "filled"}
         opening = query.playable_until_ms == 0
-        if opening:
-            start = source.prefix()
-            first = source.gap(start) if 0 < start <= query.offset_bytes else None
-            if first is None or first[0] != bounds[0] or bounds[0] - start > 8 * MIB:
-                return waiting
+        if opening and not _is_opening_gap(source, query.offset_bytes, bounds[0]):
+            return waiting
         reader = VerifiedIO(source)
         with reader.container() as container:
             if opening and (container.start_time is None or abs(container.start_time) >= av.time_base * 0.3):
@@ -414,6 +417,8 @@ def lookup(source: TorrentSource, query: Gap) -> dict:
             source.read(query.offset_bytes, query.offset_bytes + 1)
             return {"state": "filled"}
         if current[0] != bounds[0] or current[1] < bounds[1]:
+            return waiting
+        if opening and not _is_opening_gap(source, query.offset_bytes, bounds[0]):
             return waiting
         return {"state": "candidate", "resume_ms": resume, "offset_bytes": query.offset_bytes}
     except Unavailable as error:

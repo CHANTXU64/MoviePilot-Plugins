@@ -162,3 +162,76 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(client.post("/open", params=enabled, json=body).status_code, 200)
             s.end = len(s.data)
             self.assertEqual(client.post("/open", params=enabled, json=dict(body, request_id="next")).status_code, 409)
+
+    def test_opening_lookup_rejects_gap_split_during_demux(self):
+        # Three missing pieces shrink into two disjoint gaps while _landing runs:
+        # [p1] and [p3], with middle piece [p2] completed mid-probe.
+        p1 = self.packet // PIECE * PIECE
+        p2 = p1 + PIECE
+        p3 = p2 + PIECE
+        end = p3 + PIECE
+        s = self.source
+        s.hole, s.end = p1, end
+        split = False
+
+        def gap(offset, **flags):
+            if split:
+                if p1 <= offset < p2:
+                    return (p2, p3)
+                if p3 <= offset < end:
+                    return (end, len(self.data))
+                return None
+            return (end, len(self.data)) if p1 <= offset < end else None
+
+        original_read = s.read
+
+        def read(start, stop, **flags):
+            nonlocal split
+            if start >= end:
+                split = True
+            return original_read(start, stop, **flags)
+
+        with patch.object(s, "gap", side_effect=gap), patch.object(s, "read", side_effect=read):
+            self.assertEqual(lookup(s, Gap(p3, 0, 0, None, 10000))["state"], "waiting")
+            self.assertTrue(split)
+            # Confirm the split state itself also stays waiting on a follow-up query.
+            self.assertEqual(lookup(s, Gap(p3, 0, 0, None, 10000))["state"], "waiting")
+
+    def test_control_retires_source_on_task_time_rejection_and_unauthorized_eviction(self):
+        from unittest.mock import Mock
+
+        actor = Actor(1, "owner")
+        target = Target(history_id=1, subscription_id=1, created_at=1000, media_source="themoviedb",
+                        media_id="42", season=1, episode=1, downloader="qb")
+        binding = Binding(actor, target, "a" * 40, 1000)
+
+        # 1) _create fails task_time check after TorrentSource construction.
+        rejected_source = Mock(meta=SimpleNamespace(added=2000))
+        control = Control(
+            lambda: True, "qb", lambda: (object(), (object(),)),
+            lambda *_: binding, lambda _instance: object(),
+        )
+        self.addCleanup(control.close)
+        with patch("trialstream.control.TorrentSource", return_value=rejected_source):
+            with self.assertRaises(Unavailable) as error:
+                control.status(actor, target)
+        self.assertEqual(error.exception.reason, "task_time")
+        rejected_source.retire.assert_called_once()
+
+        # 2) Existing cached entry becomes unauthorized during status():
+        # must evict from entries, revoke live tickets, and retire the source.
+        live_source = Mock(meta=SimpleNamespace(size=1024))
+        allowed = [True]
+        session = Session("src-auth", live_source, lambda: allowed[0])
+        control.entries[binding] = Entry(session, time.monotonic())
+        grant = control.tickets.issue(session, "req-1")
+        self.assertTrue(control.tickets.has_players(session))
+        self.assertIn(grant["session_id"], control.tickets.sessions)
+        allowed[0] = False
+        with self.assertRaises(Unavailable) as gone:
+            control.status(actor, target)
+        self.assertEqual(gone.exception.state, "gone")
+        self.assertNotIn(binding, control.entries)
+        self.assertFalse(control.tickets.has_players(session))
+        self.assertNotIn(grant["session_id"], control.tickets.sessions)
+        live_source.retire.assert_called_once()
