@@ -2,9 +2,11 @@
   "TrialStream": {
     "name": "边下边播",
     "description": "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。",
-    "version": "0.1.20",
+    "version": "0.1.21",
+    "icon": "https://raw.githubusercontent.com/CHANTXU64/MoviePilot-Plugins/main/icons/trialstream.png",
     "author": "CHANTXU64",
     "author_url": "https://github.com/CHANTXU64",
+    "plugin_readme": "https://github.com/CHANTXU64/MoviePilot-Plugins/blob/main/README.md",
     "level": 2,
     "labels": [
       "下载管理",
@@ -12,6 +14,7 @@
     ],
     "system_version": ">=3.4.1",
     "history": {
+      "v0.1.21": "补充插件图标与插件市场使用说明链接。",
       "v0.1.20": "补全任务时间校验失败与失权移除时的下载源退役和票据清理，起播缺口校验返回前复核缺口是否分裂。",
       "v0.1.19": "放宽 MoviePilot 版本要求至 v3.4.1 及以上（>=3.4.1），支持在 v3.4.2 及更高版本安装和启用。",
       "v0.1.18": "控制面鉴权改用短会话释放数据库连接，复用并及时关闭 qBittorrent HTTP 会话，避免慢请求占用连接池。",

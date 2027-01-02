@@ -104,7 +104,7 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.20")
+        self.assertEqual(ready["plugin_version"], "0.1.21")
         self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
@@ -135,6 +135,12 @@ class AdapterTests(unittest.TestCase):
         manifest = json.loads((Path(__file__).resolve().parents[1] / "package.v3.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["TrialStream"]["system_version"], ">=3.4.1")
         self.assertEqual(manifest["TrialStream"]["version"], mp341.VERSION)
+        self.assertEqual(manifest["TrialStream"]["icon"], mp341.Plugin.plugin_icon)
+        self.assertEqual(
+            manifest["TrialStream"]["plugin_readme"],
+            "https://github.com/CHANTXU64/MoviePilot-Plugins/blob/main/README.md",
+        )
+        self.assertTrue((Path(__file__).resolve().parents[1] / "icons" / "trialstream.png").is_file())
 
     def test_auto_panel_and_reader_cover_existing_tasks_under_local_download_root(self):
         root = "/data/volume/downloads"

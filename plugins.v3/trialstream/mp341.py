@@ -121,7 +121,7 @@ class PanelRequest(BaseModel):
 class Plugin:
     plugin_name = "边下边播"
     plugin_desc = "为已适配的客户端提供 qBittorrent 单集试看接口，支持下载中播放、缺块等待和跳过小缺口。"
-    plugin_icon = ""
+    plugin_icon = "https://raw.githubusercontent.com/CHANTXU64/MoviePilot-Plugins/main/icons/trialstream.png"
     plugin_version = VERSION
     plugin_author = "CHANTXU64"
     author_url = "https://github.com/CHANTXU64"
