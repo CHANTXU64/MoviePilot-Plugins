@@ -104,19 +104,37 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.18")
+        self.assertEqual(ready["plugin_version"], "0.1.19")
         self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
         self.conf.config["sequentail"] = False
         self.assertEqual(capability()["reason"], "configuration")
+        self.conf.config["sequentail"] = True
         self.plugin.init_plugin(dict(self.config, enabled=False))
         self.assertEqual(capability()["reason"], "disabled")
         self.plugin.init_plugin({"enabled": True})
         self.assertEqual(capability()["reason"], "configuration")
-        with patch.object(mp341, "get_app_version", return_value="v3.5.0"):
-            self.plugin.init_plugin(self.config)
-            self.assertEqual(capability()["reason"], "unsupported")
+        for version in ("v3.4.1", "v3.4.2", "v3.4.2-1", "v3.4.10", "v3.5.0", "v4.0.0"):
+            with patch.object(mp341, "get_app_version", return_value=version):
+                self.plugin.init_plugin(self.config)
+                status = capability()
+                self.assertTrue(status["eligible"], version)
+                self.assertIsNone(status["reason"], version)
+        for version in ("v3.4.0", "v3.4.1-beta.1", "v2.9.0", "", "dev", None):
+            with patch.object(mp341, "get_app_version", return_value=version):
+                self.plugin.init_plugin(self.config)
+                status = capability()
+                self.assertFalse(status["eligible"], repr(version))
+                self.assertEqual(status["reason"], "unsupported", repr(version))
+        self.plugin.is_clone = True
+        self.plugin.init_plugin(self.config)
+        self.assertEqual(capability()["reason"], "unsupported")
+        self.plugin.is_clone = False
+        from pathlib import Path
+        manifest = json.loads((Path(__file__).resolve().parents[1] / "package.v3.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["TrialStream"]["system_version"], ">=3.4.1")
+        self.assertEqual(manifest["TrialStream"]["version"], mp341.VERSION)
 
     def test_auto_panel_and_reader_cover_existing_tasks_under_local_download_root(self):
         root = "/data/volume/downloads"

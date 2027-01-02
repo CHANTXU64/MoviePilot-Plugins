@@ -1,4 +1,4 @@
-"""Narrow adapter for MoviePilot standard v3.4.1. No direct SQL, user-supplied paths or qB mutations."""
+"""Narrow adapter for MoviePilot standard v3.4.1+. No direct SQL, user-supplied paths or qB mutations."""
 
 import threading
 import time
@@ -13,6 +13,8 @@ from app.runtime.version import get_app_version
 from app.sdk.queries import get_download_history, list_download_history
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from packaging.specifiers import SpecifierSet
+from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict
 
 from .control import VERSION, Actor, Control, control_routes, resolve
@@ -98,6 +100,16 @@ def client(instance):
 
 
 _LOGIN = Depends(verify_token)
+_MIN_MP_VERSION = SpecifierSet(">=3.4.1")
+
+
+def _supported_version(raw) -> bool:
+    if not isinstance(raw, str):
+        return False
+    try:
+        return _MIN_MP_VERSION.contains(Version(raw), prereleases=True)
+    except InvalidVersion:
+        return False
 
 
 class PanelRequest(BaseModel):
@@ -144,7 +156,7 @@ class Plugin:
         def mounts(conf):
             return resolve_mounts(config, conf, _local_dirs)
 
-        supported = get_app_version() == "v3.4.1" and not self.is_clone
+        supported = _supported_version(get_app_version()) and not self.is_clone
         enabled = config.get("enabled") is True
         self._requested = bool(supported and enabled and name)
         self._incompatibility = "unsupported" if not supported else "configuration" if enabled else "disabled"
