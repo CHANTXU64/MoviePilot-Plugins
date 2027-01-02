@@ -210,6 +210,7 @@ function createPanel({ h, ref, resolveComponent, onMounted, onBeforeUnmount }) {
           } else if (data.paths.length) {
             options.push(
               caption(data.same_path ? '使用 MP 本地下载目录，两边路径相同' : '下载器路径映射（qB → MP）'),
+              caption('只替换开头，后面的分类和子目录不变。已使用 MP 路径的任务会匹配下方同路径规则。'),
             )
             options.push(
               ...data.paths.map((path) =>

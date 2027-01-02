@@ -53,8 +53,48 @@ class SettingsTests(unittest.TestCase):
         self.done = mount("/out", "/media/done")
         self.key = selection_key(self.conf.name)
 
-    def test_auto_reverses_mp_rules_without_scanning_other_dirs(self):
-        self.assertEqual(resolve_mounts(self.config, self.conf, self.fail), (self.tmp, self.done))
+    def test_auto_does_not_include_unrelated_local_directories(self):
+        self.assertEqual(resolve_mounts(self.config, self.conf, directories), (self.tmp, self.done))
+
+    def test_auto_accepts_registered_local_destination_and_preserves_suffix(self):
+        conf = qb(rows=[("local:/media", "/data")])
+        root = "/media/volume/qb/downloads"
+
+        def local():
+            return [Record(storage="local", download_path=root), Record(storage="local", download_path="/other")]
+
+        direct = mount(root, root)
+        rules = resolve_mounts(self.config, conf, local)
+        self.assertEqual(rules, (mount("/data", "/media"), direct))
+        for path in ("/data/volume/qb/downloads/category/pack/e02.mkv", root + "/category/pack/e02.mkv"):
+            source = PurePosixPath(path)
+            matched = [m for m in rules if source.is_relative_to(m.remote)]
+            self.assertEqual(len(matched), 1)
+            self.assertEqual(matched[0].local / source.relative_to(matched[0].remote), Path(root + "/category/pack/e02.mkv"))
+        for path in ("/data-old/pack", "/media/private", root + "-backup", "/other"):
+            self.assertFalse(any(PurePosixPath(path).is_relative_to(m.remote) for m in rules))
+        self.assertEqual(len(panel_options({"home": conf}, self.config, local)["paths"]), 2)
+        config = dict(self.config, mapping_mode="select")
+        config[self.key] = [option_id(rules[0])]
+        self.assertEqual(resolve_mounts(config, conf, local), (rules[0],))
+        config[self.key] = [option_id(direct)]
+        self.assertEqual(resolve_mounts(config, conf, local), (direct,))
+        self.assertEqual(resolve_mounts(config, conf, lambda: []), ())
+
+    def test_auto_never_overrides_other_explicit_or_unsupported_rules(self):
+        root = "/media/volume/downloads"
+
+        def local():
+            return [Record(storage="local", download_path=root)]
+
+        for remote in ("/media", root, root + "/restricted"):
+            for target in ("smb:/private", "/different"):
+                with self.subTest(remote=remote, target=target):
+                    conf = qb(rows=[("/media", "/data"), (target, remote)])
+                    self.assertNotIn(mount(root, root), mp_mounts(conf, local))
+        for storage in ("remote", "smb"):
+            self.assertEqual(mp_mounts(qb(rows=[("/media", "/data")]),
+                             lambda: [Record(storage=storage, download_path=root)]), (mount("/data", "/media"),))
 
     def test_no_mapping_uses_only_local_download_dirs(self):
         self.assertEqual(

@@ -19,7 +19,7 @@ from .index import inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.14"
+VERSION = "0.1.15"
 
 
 class Target(BaseModel):

@@ -55,13 +55,19 @@ def parse_mounts(text):
     return tuple(result)
 
 
+def _local_downloads(local_dirs):
+    for directory in local_dirs():
+        if (directory.storage or "local") == "local":
+            path = _local(directory.download_path)
+            if path:
+                yield Mount(PurePosixPath(path), path)
+
+
 def mp_mounts(conf, local_dirs):
-    """MP stores (storage, downloader). Never turn an unsupported mapping into an identity mapping."""
+    """MP stores (storage, downloader). Explicit qB prefixes take precedence."""
     rows = conf.path_mapping
     if not rows:
-        # Only trust roots explicitly listed under MP's local download directories.
-        paths = [_local(d.download_path) for d in local_dirs() if (d.storage or "local") == "local"]
-        return tuple(dict.fromkeys(Mount(PurePosixPath(p), p) for p in paths if p))
+        return tuple(dict.fromkeys(_local_downloads(local_dirs)))
 
     # MP uses the first matching prefix. An unsupported or conflicting rule inside
     # a broader root must not let that root silently grant access to another tree.
@@ -83,6 +89,17 @@ def mp_mounts(conf, local_dirs):
                 break
         else:
             result.append(Mount(remote, local))
+    # Existing tasks can already use the MP-side path. Only add a same-path
+    # root if MP registered it for local downloads under a verified mapping.
+    # Never guess the whole destination tree or mask an explicit qB rule.
+    if result and len(rules) == len(rows):
+        targets = {mount.local for mount in result}
+        for same in _local_downloads(local_dirs):
+            if not any(same.local.is_relative_to(root) for root in targets):
+                continue
+            if any(same.remote.is_relative_to(r) or r.is_relative_to(same.remote) for r, _ in rules):
+                continue
+            result.append(same)
     return tuple(dict.fromkeys(result))
 
 

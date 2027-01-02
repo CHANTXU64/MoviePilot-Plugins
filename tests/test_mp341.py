@@ -42,7 +42,7 @@ class AdapterTests(unittest.TestCase):
         self.request = Request({"type": "http", "headers": [(b"authorization", b"Bearer test")]})
         service = SimpleNamespace(instance=object(), config=self.conf)
         for name, value in [
-            ("get_app_version", "v3.4.1"), ("_downloaders", {"qb": self.conf}),
+            ("get_app_version", "v3.4.1"), ("_downloaders", {"qb": self.conf}), ("_local_dirs", []),
             ("_service", service), ("client", self.qb), ("get_host_runtime", Mock()),
         ]:
             stub = patch.object(mp341, name, return_value=value)
@@ -101,7 +101,7 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.14")
+        self.assertEqual(ready["plugin_version"], "0.1.15")
         self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
@@ -114,6 +114,22 @@ class AdapterTests(unittest.TestCase):
         with patch.object(mp341, "get_app_version", return_value="v3.5.0"):
             self.plugin.init_plugin(self.config)
             self.assertEqual(capability()["reason"], "unsupported")
+
+    def test_auto_panel_and_reader_cover_existing_tasks_under_local_download_root(self):
+        root = "/data/volume/downloads"
+        self.qb.app_preferences.return_value = {
+            "incomplete_files_ext": True, "save_path": root + "/category", "temp_path_enabled": False,
+        }
+        directory = SimpleNamespace(storage="local", download_path=root)
+        with patch.object(mp341, "_local_dirs", return_value=[directory]):
+            panel = json.loads(self.plugin._panel(mp341.PanelRequest(refresh=True)).body)
+            self.assertTrue(panel["active"])
+            self.assertEqual(panel["model"]["mapping_mode"], "auto")
+            self.assertEqual(panel["coverage"][-1]["status"], "映射已覆盖")
+            expected = ["/qb → /data", f"{root} → {root}"]
+            self.assertEqual([row["title"] for row in panel["paths"]], expected)
+            _, mounts = self.plugin._control.connection()
+            self.assertEqual([f"{m.remote} → {m.local}" for m in mounts], expected)
 
     def test_unavailable_library_configuration_leaves_handoff_waiting(self):
         with patch.object(mp341, "DirectoryHelper") as helper:
