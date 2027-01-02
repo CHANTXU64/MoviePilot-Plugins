@@ -19,8 +19,7 @@ from .index import inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-
-VERSION = "0.1.11"
+VERSION = "0.1.12"
 
 
 class Target(BaseModel):
@@ -34,6 +33,7 @@ class Target(BaseModel):
     episode: int = Field(ge=1, le=99999)
     episode_group: str | None = Field(default=None, max_length=128)
     downloader: str = Field(min_length=1, max_length=128)
+    season_packs: bool = False
 
     @field_validator("created_at", mode="before")
     @classmethod
@@ -85,18 +85,19 @@ class Binding:
     target: Target
     infohash: str
     recorded: int
+    file_index: int = 0
 
 
-def _matches(history, target):
+def _selection(history, target):
     note = history.note
     if not isinstance(note, Mapping):
-        return False
+        return None
     subscription = note.get("subscription_download")
     selection = note.get("confirmed_selection")
     if not isinstance(subscription, Mapping) or not isinstance(selection, Mapping):
-        return False
+        return None
     selections = selection.get("downloaders")
-    return (
+    if not (
         history.type == "电视剧"
         and history.media_source == target.media_source
         and history.media_id == target.media_id
@@ -109,8 +110,22 @@ def _matches(history, target):
         and not subscription.get("upgrade_episodes")
         and selection.get("version") == 3
         and isinstance(selections, Mapping)
-        and tuple(tuple(pair) for pair in selections.get(target.downloader, ())) == ((0, 0),)
-    )
+        # MP retains earlier selections for the same hash on other downloaders.
+        and target.downloader in selections
+    ):
+        return None
+    # The v3 receipt stores inclusive ranges of qB file indices. Only MP may
+    # select the file; episode numbers and torrent titles are not file indices.
+    ranges = selections[target.downloader]
+    if not isinstance(ranges, (list, tuple)) or len(ranges) != 1:
+        return None
+    pair = ranges[0]
+    if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+        return None
+    first, last = pair
+    if type(first) is int and type(last) is int and 0 <= first == last:
+        return first
+    return None
 
 
 def resolve(actor, target, history_by_id, owned_tasks):
@@ -134,13 +149,15 @@ def resolve(actor, target, history_by_id, owned_tasks):
         or owned.downloader != target.downloader
         or owned.download_hash != infohash
         or owned.date != history.date
-        or not _matches(owned, target)
     ):
+        raise Unavailable("unsupported")
+    index = _selection(owned, target)
+    if index is None:
         raise Unavailable("unsupported")
     recorded = int(time.mktime(time.strptime(owned.date, "%Y-%m-%d %H:%M:%S")))
     if not target.created_at - 10 <= recorded <= int(time.time()) + 10:
         raise Unavailable("unsupported")
-    return Binding(actor, target, infohash, recorded)
+    return Binding(actor, target, infohash, recorded, index)
 
 
 def transferred_file(binding, meta, records):
@@ -209,13 +226,14 @@ class Entry:
 class Control:
     """One explicitly configured downloader. Only the SDK adapter may create the qB client."""
 
-    def __init__(self, enabled, name, connection, resolve_binding, client, transfers=None):
+    def __init__(self, enabled, name, connection, resolve_binding, client, transfers=None, *, library_mounts=tuple):
         self.tickets = Tickets(enabled)
         self.name = name
         self.connection = connection
         self.resolve_binding = resolve_binding
         self.client = client
         self.transfers = transfers
+        self.library_mounts = library_mounts
         self.entries: dict[Binding, Entry] = {}
         self.creating: set[Binding] = set()
         self.lock = threading.Lock()
@@ -248,7 +266,10 @@ class Control:
         instance, mounts = self.connection()
         if instance is None or not mounts:
             raise Unavailable("unsupported")
-        source = TorrentSource(self.client(instance), binding.infohash, mounts)
+        source = TorrentSource(
+            self.client(instance), binding.infohash, mounts,
+            selected=binding.file_index, season_packs=binding.target.season_packs,
+        )
         if not binding.target.created_at - 10 <= source.meta.added <= binding.recorded + 10:
             raise Unavailable("unsupported")
 
@@ -353,7 +374,7 @@ class Control:
                 raise denied(409)
             session = entry.session
             try:
-                snap = session.source.progress(force=True)
+                snap = session.source.progress(force=True, renewing=request.session_id is not None)
             except MovingTorrent:
                 # Only an unexpired player bound to this task can renew during a move.
                 # Tickets.issue rechecks the owner, session and downloader bindings.
@@ -369,8 +390,14 @@ class Control:
                 ):
                     # No ticket was issued. Only this conflict is safe to retry at start.
                     raise HTTPException(409, headers={**PRIVATE, "Retry-After": "1"})
-                if startup(session.source) != entry.video:
-                    raise denied(409)
+                try:
+                    if startup(session.source) != entry.video:
+                        raise denied(409)
+                except Unavailable as error:
+                    if error.state != "pending":
+                        raise
+                    # The container probe touched a piece still waiting for .parts.
+                    raise HTTPException(409, headers={**PRIVATE, "Retry-After": "1"}) from None
             receipt = self.tickets.issue(session, request.request_id, request.session_id)
             return {**receipt, "video_stream_index": entry.video, "handoff": self.transfers is not None}
 
@@ -391,7 +418,12 @@ class Control:
         file = transferred_file(binding, meta, self.transfers(binding.infohash))
         if file is None:
             return {"state": "waiting"}
-        hashes = base64.b64encode(b"".join(meta.digests)).decode("ascii")
+        digests = meta.digests
+        if len(meta.files) > 1:
+            digests = session.source.handoff_hashes(file, self.library_mounts)
+        if digests is None:
+            return {"state": "waiting"}
+        hashes = base64.b64encode(b"".join(digests)).decode("ascii")
         if not self.tickets.active(session, handoff=True) or not session.authorized():
             raise denied(403)
         return {
@@ -401,6 +433,7 @@ class Control:
             "file": file,
             "piece_size": meta.piece_size,
             "piece_hashes": hashes,
+            **({"piece_offset": meta.piece_offset} if len(meta.files) > 1 else {}),
         }
 
 
@@ -412,6 +445,7 @@ def control_routes(control, current, unavailable_reason=None):
         return JSONResponse(
             {
                 "protocol_version": 1,
+                "season_packs": True,
                 "plugin_version": VERSION,
                 "reason": None if enabled else (unavailable_reason or "disabled"),
                 "enabled": enabled,

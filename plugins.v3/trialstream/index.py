@@ -58,7 +58,7 @@ class VerifiedIO:
         if stop == self.offset:
             return b""
         try:
-            data = self.source.read(self.offset, stop)
+            data = self.source.read(self.offset, stop, probe=True)
         except Exception:
             self.failed = True
             raise

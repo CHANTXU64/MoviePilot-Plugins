@@ -66,7 +66,8 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.11")
+        self.assertEqual(ready["plugin_version"], "0.1.12")
+        self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
         self.conf.config["sequentail"] = False
         self.assertEqual(capability()["reason"], "configuration")
@@ -77,6 +78,12 @@ class AdapterTests(unittest.TestCase):
         with patch.object(mp341, "get_app_version", return_value="v3.5.0"):
             self.plugin.init_plugin(self.config)
             self.assertEqual(capability()["reason"], "unsupported")
+
+    def test_unavailable_library_configuration_leaves_handoff_waiting(self):
+        with patch.object(mp341, "DirectoryHelper") as helper:
+            for failure in (RuntimeError(), ValueError()):
+                helper.return_value.get_local_library_dirs.side_effect = failure
+                self.assertEqual(self.plugin._control.library_mounts(), ())
 
     def test_temporary_preferences_timeout_does_not_revoke_existing_tickets(self):
         self.current()

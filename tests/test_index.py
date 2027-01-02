@@ -59,7 +59,7 @@ class IndexTests(unittest.TestCase):
     def test_moov_can_extend_to_eof_but_no_box_can_escape_file(self):
         for length in (0, 12, 4, 13):
             data = length.to_bytes(4, "big") + b"moovtest"
-            reader = VerifiedIO(Object(meta=Object(size=12), read=lambda a, b: data[a:b]))
+            reader = VerifiedIO(Object(meta=Object(size=12), read=lambda a, b, block=data, **_: block[a:b]))
             if length in (0, 12):
                 reader._moov()
                 self.assertEqual(reader.tell(), 0)

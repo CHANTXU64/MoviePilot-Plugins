@@ -23,6 +23,15 @@ def _local(value):
     return Path(path) if path and len(path.parts) > 1 else None
 
 
+def library_mounts(directories):
+    """Only MP's registered local library roots can supply a moved edge."""
+    return tuple(
+        Mount(PurePosixPath(path), path)
+        for item in directories
+        if item.library_storage == "local" and (path := _local(item.library_path))
+    )
+
+
 def parse_mounts(text):
     """Keep the original manual syntax and reject ambiguous roots."""
     result = []

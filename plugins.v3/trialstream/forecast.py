@@ -27,9 +27,12 @@ class DownloadHistory:
     def assess(self, snap, meta, duration):
         states = snap.states
         piece, size, now = meta.piece_size, meta.size, snap.updated
+        offset = getattr(meta, "piece_offset", 0)
         done = states.count(2) * piece
+        if states[0] == 2:
+            done -= offset
         if states[-1] == 2:
-            done -= len(states) * piece - size
+            done -= len(states) * piece - offset - size
         gap = _MISSING.search(states)
         prefix = gap.start() if gap else len(states)
         samples = self.samples
@@ -105,15 +108,15 @@ class DownloadHistory:
             # torrent does not support a credible sequential delivery forecast.
             if number >= 4096:
                 return Forecast(False, "fragmented")
-            start = run.start() * piece
+            start = run.start() * piece - offset
             endpoints = (run.start(), run.end() - 1)
-            if run.end() * piece > size and run.end() - run.start() > 2:
+            if run.end() * piece - offset > size and run.end() - run.start() > 2:
                 endpoints += (run.end() - 2,)
             for index in endpoints:
-                end = min(size, (index + 1) * piece)
+                end = min(size, (index + 1) * piece - offset)
                 arrival = reserve + (missing + end - start) / rate
-                fraction = index * piece / size
+                fraction = (index * piece - offset) / size
                 required = max(required, arrival / (0.90 * fraction))
-            missing += min(size, run.end() * piece) - start
+            missing += min(size, run.end() * piece - offset) - start
         seconds = math.ceil(required)
         return Forecast(seconds <= duration, None if seconds <= duration else "buffering", seconds)

@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .control import VERSION, Actor, Control, control_routes, resolve
 from .diagnostics import panel_checks, requirements
-from .settings import panel_model, panel_options, resolve_mounts
+from .settings import library_mounts, panel_model, panel_options, resolve_mounts
 from .stream import PRIVATE, data_routes, denied
 
 
@@ -36,6 +36,13 @@ def _local_dirs():
         return DirectoryHelper().get_download_dirs()
     except (RuntimeError, ValueError):
         return []
+
+
+def _library_mounts():
+    try:
+        return library_mounts(DirectoryHelper().get_local_library_dirs())
+    except (RuntimeError, ValueError):
+        return ()
 
 
 def _service(name):
@@ -134,6 +141,7 @@ class Plugin:
             binding,
             client,
             lambda infohash: self.chain.transfer_history_repository.list_by_hash(infohash),
+            library_mounts=_library_mounts,
         )
         self.get_state()
 
