@@ -13,7 +13,6 @@ from trialstream.stream import Session
 with patch.dict(sys.modules, {name: Mock() for name in (
     "app.adapters.web.security.access",
     "app.api.context",
-    "app.api.dependencies.auth",
     "app.application.directory",
     "app.application.downloader",
     "app.runtime.version",
@@ -40,10 +39,14 @@ class AdapterTests(unittest.TestCase):
         )
         self.token = SimpleNamespace(purpose="authentication", agent_authorization_id=None, sub=1)
         self.request = Request({"type": "http", "headers": [(b"authorization", b"Bearer test")]})
+        self.users = Mock()
+        self.users.get_by_id.side_effect = lambda uid: self.user if uid == self.user.id else None
+        self.runtime = Mock()
+        self.runtime.authentication.standalone_user.return_value = self.users
         service = SimpleNamespace(instance=object(), config=self.conf)
         for name, value in [
             ("get_app_version", "v3.4.1"), ("_downloaders", {"qb": self.conf}), ("_local_dirs", []),
-            ("_service", service), ("client", self.qb), ("get_host_runtime", Mock()),
+            ("_service", service), ("client", self.qb), ("get_host_runtime", self.runtime),
         ]:
             stub = patch.object(mp341, name, return_value=value)
             stub.start()
@@ -52,7 +55,7 @@ class AdapterTests(unittest.TestCase):
         self.addCleanup(self.plugin.stop_service)
 
     def current(self):
-        return self.plugin._current(self.request, self.user, self.token)
+        return self.plugin._current(self.request, self.token)
 
     def status(self, expected, action, *args):
         with self.assertRaises(HTTPException) as error:
@@ -101,7 +104,7 @@ class AdapterTests(unittest.TestCase):
 
         ready = capability()
         self.assertTrue(ready["eligible"])
-        self.assertEqual(ready["plugin_version"], "0.1.17")
+        self.assertEqual(ready["plugin_version"], "0.1.18")
         self.assertTrue(ready["episode_progress"])
         self.assertTrue(ready["season_packs"])
         self.assertIsNone(ready["reason"])
@@ -122,7 +125,7 @@ class AdapterTests(unittest.TestCase):
         }
         directory = SimpleNamespace(storage="local", download_path=root)
         with patch.object(mp341, "_local_dirs", return_value=[directory]):
-            panel = json.loads(self.plugin._panel(mp341.PanelRequest(refresh=True)).body)
+            panel = json.loads(self.plugin._panel(mp341.PanelRequest(refresh=True), self.request, self.token).body)
             self.assertTrue(panel["active"])
             self.assertEqual(panel["model"]["mapping_mode"], "auto")
             self.assertEqual(panel["coverage"][-1]["status"], "映射已覆盖")
@@ -149,13 +152,18 @@ class AdapterTests(unittest.TestCase):
         self.status(503, self.current)
         self.assertIs(tickets.require(read), session)
         self.assertFalse(self.plugin.get_state())
-        panel = self.plugin._panel(mp341.PanelRequest(refresh=True))
+        panel = self.plugin._panel(mp341.PanelRequest(refresh=True), self.request, self.token)
         self.assertFalse(json.loads(panel.body)["active"])
         self.status(503, self.current)
         self.assertIs(tickets.require(read), session)
         self.user.is_active = False
-        self.status(403, self.current)
+        self.status(401, self.current)
+        self.status(401, self.plugin._panel, mp341.PanelRequest(refresh=False), self.request, self.token)
         self.user.is_active = True
+        self.user.is_superuser = False
+        self.status(403, self.current)
+        self.status(403, self.plugin._panel, mp341.PanelRequest(refresh=False), self.request, self.token)
+        self.user.is_superuser = True
         self.qb.app_preferences.side_effect = None
         self.plugin._probe_cache = None
         self.current()
@@ -173,3 +181,31 @@ class AdapterTests(unittest.TestCase):
         self.qb.app_preferences.side_effect = None
         self.assertFalse(self.plugin.get_state())
         self.assertFalse(self.plugin._control.tickets.enabled())
+
+    def test_control_auth_uses_short_session_and_closes_qb_http_sessions(self):
+        import inspect
+        from trialstream.source import TorrentSource, Unavailable, close_client
+
+        # Neither _current nor _panel may pull a request-scoped DB session dependency.
+        self.assertEqual(list(inspect.signature(mp341.Plugin._current).parameters), ["self", "request", "token"])
+        self.assertEqual(list(inspect.signature(mp341.Plugin._panel).parameters), ["self", "body", "request", "token"])
+        # Reuses one probe client per downloader instance and closes it on stop/failure.
+        session = Mock()
+        self.qb._http_session = session
+        self.plugin._probe_cache = None
+        self.assertTrue(self.plugin.get_state())
+        self.plugin.stop_service()
+        session.close.assert_called_once()
+        self.assertIsNone(self.qb._http_session)
+        # A failed TorrentSource initialization must also release its qB HTTP session immediately.
+        failing_qb = Mock()
+        failing_session = Mock()
+        failing_qb._http_session = failing_session
+        failing_qb.torrents_info.return_value = []
+        with self.assertRaises(Unavailable):
+            TorrentSource(failing_qb, "a" * 40, (object(),))
+        failing_session.close.assert_called_once()
+        self.assertIsNone(failing_qb._http_session)
+        # close_client is idempotent.
+        close_client(failing_qb)
+        failing_session.close.assert_called_once()

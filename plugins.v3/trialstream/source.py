@@ -44,6 +44,16 @@ def _positive(value, reason="file_size"):
     return value
 
 
+def close_client(client):
+    """Close qbittorrentapi's underlying requests.Session without sending a logout call."""
+    session = getattr(client, "_http_session", None)
+    if session is not None and callable(getattr(session, "close", None)):
+        try:
+            session.close()
+        finally:
+            client._http_session = None
+
+
 def parse_range(header: str | None, size: int) -> tuple[int, int]:
     """Single byte-range only. Internal ranges are half open."""
     match = re.fullmatch(r"(?i:bytes)=([0-9]{0,19})-([0-9]{0,19})", header or "")
@@ -201,15 +211,19 @@ class TorrentSource:
         self._snapshot = None
         self._gone = False
         self._identity = None
-        row = self._row(infohash)
-        _require(row.get("state") != "moving", "moving")
         self._previous = previous
-        self.meta = Metadata.load(client, infohash, row, selected, season_packs, previous)
+        self._roots = ()
+        self._wanted = previous
+        try:
+            row = self._row(infohash)
+            _require(row.get("state") != "moving", "moving")
+            self.meta = Metadata.load(client, infohash, row, selected, season_packs, previous)
+        except BaseException:
+            close_client(client)
+            raise
         self._edges = tuple(i for i in {0, len(self.meta.digests) - 1} if self.meta.shared(i))
         self._edge_hashes = {}
         self._edge_retry = {}
-        self._roots = ()
-        self._wanted = previous
 
     def _row(self, infohash):
         rows = self._client.torrents_info(torrent_hashes=[infohash])
@@ -329,6 +343,7 @@ class TorrentSource:
         with self._lock:
             self._gone = True
             self._clear()
+            close_client(self._client)
 
     def progress(self, *, force=False, renewing=False) -> Snapshot:
         with self._lock:

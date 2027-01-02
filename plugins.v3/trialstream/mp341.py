@@ -7,18 +7,18 @@ from collections.abc import Mapping
 import qbittorrentapi
 from app.adapters.web.security.access import verify_token
 from app.api.context import get_host_runtime
-from app.api.dependencies.auth import get_current_active_superuser
 from app.application.directory import DirectoryHelper
 from app.application.downloader import DownloaderHelper
 from app.runtime.version import get_app_version
 from app.sdk.queries import get_download_history, list_download_history
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
 from .control import VERSION, Actor, Control, control_routes, resolve
 from .diagnostics import panel_checks, requirements
 from .settings import library_mounts, panel_model, panel_options, resolve_mounts
+from .source import close_client
 from .stream import PRIVATE, data_routes, denied
 
 
@@ -97,7 +97,6 @@ def client(instance):
     )
 
 
-_ADMIN = Depends(get_current_active_superuser)
 _LOGIN = Depends(verify_token)
 
 
@@ -123,6 +122,9 @@ class Plugin:
     _users = None
     _saved_config = None
     _name = ""
+    _probe_lock = None
+    _probe_cache = None
+    _probe_client = None
 
     def init_plugin(self, config=None):
         self.stop_service()
@@ -137,6 +139,7 @@ class Plugin:
         self._saved_config = config
         self._probe_lock = threading.Lock()
         self._probe_cache = None
+        self._probe_client = None
 
         def mounts(conf):
             return resolve_mounts(config, conf, _local_dirs)
@@ -182,9 +185,19 @@ class Plugin:
                 cached = self._probe_cache
                 if not refresh and cached and cached[0] is service.instance and time.monotonic() < cached[1]:
                     return cached[2]
+                reused = self._probe_client
+                if reused and reused[0] is service.instance:
+                    qb = reused[1]
+                else:
+                    if reused:
+                        close_client(reused[1])
+                    qb = client(service.instance)
+                    self._probe_client = (service.instance, qb)
                 try:
-                    raw = client(service.instance).app_preferences()
+                    raw = qb.app_preferences()
                 except Exception:  # noqa: BLE001 - qB errors can contain credentials
+                    close_client(qb)
+                    self._probe_client = None
                     raw = None
                 prefs = {}
                 if isinstance(raw, Mapping) and raw:
@@ -221,7 +234,24 @@ class Plugin:
     def get_state(self):
         return self._state() is True
 
-    def _current(self, request: Request, user=_ADMIN, token=_LOGIN):
+    def _superuser(self, request: Request, token):
+        # Use a short-lived user session instead of Depends(get_current_active_superuser),
+        # which holds a sync DB pool connection open across qB HTTP, demux and file I/O.
+        if token.agent_authorization_id or token.sub is None:
+            raise denied(403)
+        users = get_host_runtime(request).authentication.standalone_user()
+        user = users.get_by_id(token.sub)
+        if not user or not user.is_active:
+            raise HTTPException(
+                status_code=401,
+                detail="用户不存在或已禁用",
+                headers={**PRIVATE, "WWW-Authenticate": "Bearer"},
+            )
+        if not user.is_superuser:
+            raise denied(403)
+        return users, user
+
+    def _current(self, request: Request, token=_LOGIN):
         # verify_token also accepts static API credentials. Require a real bearer
         # header and a direct authentication token for this exact local account.
         headers = request.headers.getlist("authorization")
@@ -231,13 +261,16 @@ class Plugin:
             or not headers[0][7:].strip()
             or token.purpose != "authentication"
             or token.agent_authorization_id
-            or token.sub != user.id
+            or token.sub is None
         ):
+            raise denied(403)
+        users, user = self._superuser(request, token)
+        if user.id != token.sub:
             raise denied(403)
         actor = Actor.from_user(user)
         if self._state() is None:
             raise denied(503)
-        self._users = get_host_runtime(request).authentication.standalone_user()
+        self._users = users
         return actor
 
     def get_api(self):
@@ -260,7 +293,8 @@ class Plugin:
         # MP loads the same Vue component for Page and Config. No second Vuetify screen.
         return []
 
-    def _panel(self, body: PanelRequest, _user=_ADMIN):
+    def _panel(self, body: PanelRequest, request: Request, token=_LOGIN):
+        self._superuser(request, token)
         downloaders = _downloaders()
         saved = self._saved_config or {}
         model = panel_model(downloaders, saved if body.config is None else body.config)
@@ -295,7 +329,18 @@ class Plugin:
     def stop_service(self):
         self._requested = False
         self._enabled = False
-        self._probe_cache = None
+        lock = self._probe_lock
+        if lock is not None:
+            with lock:
+                self._probe_cache = None
+                reused, self._probe_client = self._probe_client, None
+            if reused:
+                close_client(reused[1])
+        else:
+            self._probe_cache = None
+            reused, self._probe_client = self._probe_client, None
+            if reused:
+                close_client(reused[1])
         if self._control is not None:
             self._control.close()
         self._users = None
