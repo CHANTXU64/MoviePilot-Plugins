@@ -394,10 +394,15 @@ def lookup(source: TorrentSource, query: Gap) -> dict:
         if bounds is None:
             source.read(query.offset_bytes, query.offset_bytes + 1)
             return {"state": "filled"}
+        opening = query.playable_until_ms == 0
+        if opening:
+            start = source.prefix()
+            first = source.gap(start) if 0 < start <= query.offset_bytes else None
+            if first is None or first[0] != bounds[0] or bounds[0] - start > 8 * MIB:
+                return waiting
         reader = VerifiedIO(source)
         with reader.container() as container:
-            opening = query.playable_until_ms == 0
-            if opening and (bounds[0] - query.offset_bytes > 8 * MIB or source.prefix() != query.offset_bytes):
+            if opening and (container.start_time is None or abs(container.start_time) >= av.time_base * 0.3):
                 return waiting
             resume = _landing(container, reader, query, *bounds,
                               all_audio=opening and query.audio_stream_index is None)
@@ -408,7 +413,7 @@ def lookup(source: TorrentSource, query: Gap) -> dict:
         if current is None:
             source.read(query.offset_bytes, query.offset_bytes + 1)
             return {"state": "filled"}
-        if current != bounds:
+        if current[0] != bounds[0] or current[1] < bounds[1]:
             return waiting
         return {"state": "candidate", "resume_ms": resume, "offset_bytes": query.offset_bytes}
     except Unavailable as error:

@@ -19,7 +19,7 @@ from .index import can_skip_startup_gap, inspect_startup, startup
 from .source import MovingTorrent, TorrentSource, Unavailable
 from .stream import PRIVATE, Session, Tickets, denied
 
-VERSION = "0.1.16"
+VERSION = "0.1.17"
 
 
 class Target(BaseModel):
@@ -547,7 +547,7 @@ def control_routes(control, current, unavailable_reason=None):
                 "download_identity", "episode_receipt", "receipt_time", "append_identity", "append_ambiguous",
                 "selection_version", "selection_ranges", "selection_multiple", "pack_client",
                 "torrent_format", "container", "file_path", "duplicate_path", "corrupt",
-                "piece_size", "piece_count", "hash_count", "piece_hashes", "torrent_size", "task_time",
+                "piece_size", "piece_count", "hash_count", "piece_hashes", "torrent_size", "file_size", "task_time",
             }
             result = {
                 "state": state.get(error.state, "waiting"), "reason": error.reason,

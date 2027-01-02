@@ -115,6 +115,23 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(reply["offset_bytes"], self.packet)
         self.assertTrue(3500 < reply["resume_ms"] <= 10000)
         self.assertEqual(lookup(s, Gap(s.hole, 0, 0, None, 100))["state"], "waiting")
+        # A demuxer may seek into the middle of the first missing run before the first frame.
+        interior = lookup(s, Gap(s.hole + 128, 0, 0, None, 10000))
+        self.assertEqual(interior["state"], "candidate")
+        self.assertEqual(interior["offset_bytes"], self.packet + 128)
+        # Never treat a second hole as the first startup gap, even if both fit within 8 MiB.
+        second_hole = s.end + PIECE
+        with patch.object(s, "gap", side_effect=lambda offset, **_: (
+            (second_hole + 4096, len(self.data)) if offset >= second_hole else (s.end, second_hole)
+        )):
+            self.assertEqual(lookup(s, Gap(second_hole, 0, 0, None, 10000))["state"], "waiting")
+        # Far-end growth of the landing island during demux must not discard a verified landing.
+        with patch.object(s, "gap", side_effect=[(s.end, len(self.data) - PIECE), (s.end, len(self.data))]):
+            self.assertEqual(lookup(s, Gap(s.hole, 2000, 0, None, 10000))["state"], "candidate")
+        # Reject opening skips when media start_time is shifted away from zero.
+        with patch.object(VerifiedIO, "container") as mock_container:
+            mock_container.return_value.__enter__.return_value = SimpleNamespace(start_time=av.time_base)
+            self.assertEqual(lookup(s, Gap(s.hole, 0, 0, None, 10000))["state"], "waiting")
 
     def test_status_open_and_legacy_client_with_one_missing_piece(self):
         s = self.source
